@@ -12,7 +12,10 @@ class Track(
     var hitCount: Int,
     /** 真实时间戳（毫秒），用于精确判定静止/遗忘 */
     var lastSeenAt: Long = 0L,
-    var lastMoveAt: Long = 0L
+    var lastMoveAt: Long = 0L,
+    /** 上一帧的真实中心（不经过平滑），用于判定是否真的在动 */
+    var rawCx: Float = 0f,
+    var rawCy: Float = 0f
 ) {
     override fun toString(): String = "Track#$id ${rect.toShortString()}"
 }
@@ -32,7 +35,7 @@ enum class Profile(
     val maxTargets: Int
 ) {
     // 参数调整：阈值上调、最小面积上调，减少碎框和误报
-    HIGH("高精度", 32, 0.0006f, 1200L, 3000L, 24),
-    BALANCED("均衡", 46, 0.0012f, 700L, 1800L, 16),
-    LOW("省电", 62, 0.0024f, 400L, 1000L, 8)
+    HIGH("高精度", 32, 0.0006f, 500L, 2000L, 24),
+    BALANCED("均衡", 46, 0.0012f, 320L, 1200L, 16),
+    LOW("省电", 62, 0.0024f, 200L, 700L, 8)
 }

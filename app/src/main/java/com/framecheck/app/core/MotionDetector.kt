@@ -55,7 +55,8 @@ class MotionDetector {
     private val tracks = ArrayList<Track>()
     private var nextId = 1
 
-    private val minHitFrames = 1
+    // 至少连续出现 2 帧才显示，过滤单帧噪点与拖尾
+    private val minHitFrames = 2
 
     fun reset() {
         tracks.clear()
@@ -70,7 +71,9 @@ class MotionDetector {
     fun activeTracks(nowMs: Long): List<Track> {
         val out = ArrayList<Track>(tracks.size)
         for (t in tracks) {
-            if (t.hitCount >= minHitFrames && isActive(t, nowMs)) {
+            // 必须真的移动过至少一次（位移超过阈值），否则只是噪点抖动
+            val everMoved = t.lastMoveFrame > t.age
+            if (t.hitCount >= minHitFrames && everMoved && isActive(t, nowMs)) {
                 // 拷贝快照，避免跨线程读取时 Rect 被下一帧修改
                 out.add(
                     Track(
@@ -81,7 +84,9 @@ class MotionDetector {
                         age = t.age,
                         hitCount = t.hitCount,
                         lastSeenAt = t.lastSeenAt,
-                        lastMoveAt = t.lastMoveAt
+                        lastMoveAt = t.lastMoveAt,
+                        rawCx = t.rawCx,
+                        rawCy = t.rawCy
                     )
                 )
             }
@@ -398,18 +403,23 @@ class MotionDetector {
         pairs.sortByDescending { it.score }
 
         val smooth = 0.55f
-        // 平滑会吃掉 45% 的位移，所以阈值要按平滑后比例补偿
-        val rawThreshold = max(1.2f, w * 0.004f)
-        val moveThreshold = rawThreshold * (1f - smooth)
+        // 位移阈值：画面宽度的 1%，且不小于 2px。
+        // 直接用目标上一帧的真实位置比较，不能用平滑后的框，否则会一直误判“在动”。
+        val moveThreshold = max(2.0f, w * 0.01f)
 
         for (m in pairs) {
             if (matched[m.ti] || used[m.ri]) continue
             val tr = tracks[m.ti]
             val rg = regions[m.ri]
-            if (movementRegion(tr.rect, rg) >= moveThreshold) {
+            // 与上一帧记录的原始位置比较
+            val dx = abs(rg.cx - tr.rawCx)
+            val dy = abs(rg.cy - tr.rawCy)
+            if (dx >= moveThreshold || dy >= moveThreshold) {
                 tr.lastMoveFrame = frameIndex
                 tr.lastMoveAt = nowMs
             }
+            tr.rawCx = rg.cx
+            tr.rawCy = rg.cy
             tr.rect = Rect(
                 (tr.rect.left * (1 - smooth) + rg.l * smooth).toInt(),
                 (tr.rect.top * (1 - smooth) + rg.t * smooth).toInt(),
@@ -445,7 +455,9 @@ class MotionDetector {
                     age = frameIndex,
                     hitCount = 1,
                     lastSeenAt = nowMs,
-                    lastMoveAt = nowMs
+                    lastMoveAt = nowMs,
+                    rawCx = regions[ri].cx,
+                    rawCy = regions[ri].cy
                 )
             )
         }
