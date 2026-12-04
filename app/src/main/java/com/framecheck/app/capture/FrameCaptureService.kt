@@ -61,6 +61,7 @@ class FrameCaptureService : Service() {
         @Volatile private var consumed: Boolean = false
 
         fun start(ctx: Context, resultCode: Int, data: Intent) {
+            // resultCode 合法值：RESULT_OK(-1) / RESULT_CANCELED(0)
             pendingResultCode = resultCode
             pendingData = data
             consumed = false
@@ -155,8 +156,10 @@ class FrameCaptureService : Service() {
                 }
 
                 val (code, data) = peekPending()
-                if (code < 0 || data == null) {
-                    DetectionBus.message = "授权缺失[" + pendingDebug() + "]"
+                // 注意：Activity.RESULT_OK 就是 -1，不能用 code < 0 判断失败！
+                // 合法值只有 RESULT_OK(-1) 或 RESULT_CANCELED(0)
+                if (data == null || code != android.app.Activity.RESULT_OK) {
+                    DetectionBus.message = "授权无效[" + pendingDebug() + "]"
                     stopSelf()
                     return START_NOT_STICKY
                 }
