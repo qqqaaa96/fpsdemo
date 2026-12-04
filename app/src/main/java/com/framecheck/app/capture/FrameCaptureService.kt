@@ -132,7 +132,8 @@ class FrameCaptureService : Service() {
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) {
             if (displayId != android.view.Display.DEFAULT_DISPLAY) return
-            main.post { maybeResizeForRotation() }
+            // 重建必须排在 worker 线程，与取帧串行，否则 reader 会被两边同时操作
+            runCatching { worker.post { maybeResizeForRotation() } }
         }
     }
 
@@ -149,52 +150,72 @@ class FrameCaptureService : Service() {
         }
     }
 
+    /**
+     * 横竖屏切换时重建虚拟屏以适配新方向。
+     * 全程在 worker 线程执行，任何异常都只记录、不崩溃。
+     */
     private fun maybeResizeForRotation() {
-        val proj = projection ?: return
-        if (!isRunning) return
-        val size = currentScreenSize()
-        val nw = size[0]
-        val nh = size[1]
-        if (nw <= 0 || nh <= 0) return
-        // 宽高都没变就不用管
-        if (nw == screenW && nh == screenH) return
+        try {
+            val proj = projection ?: return
+            if (!isRunning) return
 
-        screenW = nw
-        screenH = nh
-        DetectionBus.screenWidth = nw
-        DetectionBus.screenHeight = nh
+            val size = currentScreenSize()
+            val nw = size[0]
+            val nh = size[1]
+            if (nw <= 0 || nh <= 0) return
+            if (nw == screenW && nh == screenH) return
 
-        val longSide = 640
-        val ratio = nw.toFloat() / nh.toFloat()
-        val capW: Int
-        val capH: Int
-        if (nw >= nh) {
-            capW = longSide
-            capH = (longSide / ratio).toInt().coerceAtLeast(64)
-        } else {
-            capH = longSide
-            capW = (longSide * ratio).toInt().coerceAtLeast(64)
+            val longSide = 640
+            val ratio = nw.toFloat() / nh.toFloat()
+            val capW: Int
+            val capH: Int
+            if (nw >= nh) {
+                capW = longSide
+                capH = (longSide / ratio).toInt().coerceIn(64, longSide)
+            } else {
+                capH = longSide
+                capW = (longSide * ratio).toInt().coerceIn(64, longSide)
+            }
+
+            // 先停掉旧监听，避免关闭时还有回调
+            runCatching { reader?.setOnImageAvailableListener(null, null) }
+
+            val ir = ImageReader.newInstance(capW, capH, android.graphics.PixelFormat.RGBA_8888, 3)
+            val newVd = proj.createVirtualDisplay(
+                "framecheck", capW, capH, 160,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                ir.surface, null, worker
+            )
+            if (newVd == null) {
+                ir.close()
+                return
+            }
+
+            // 新屏创建成功后才释放旧的
+            val oldVd = virtualDisplay
+            val oldReader = reader
+
+            virtualDisplay = newVd
+            reader = ir
+            screenW = nw
+            screenH = nh
+            DetectionBus.screenWidth = nw
+            DetectionBus.screenHeight = nh
+            DetectionBus.captureWidth = capW
+            DetectionBus.captureHeight = capH
+
+            frameSeq = 0
+            detector.reset()
+            DetectionBus.post(0, 0, 0, emptyList())
+            ir.setOnImageAvailableListener({ r -> onImage(r) }, worker)
+
+            // 最后再释放旧的，确保上面换引用已完成
+            runCatching { oldVd?.release() }
+            runCatching { oldReader?.close() }
+        } catch (t: Throwable) {
+            // 重建失败不能让进程挂掉，保持旧屏能跑就跑
+            DetectionBus.message = "旋转适配失败: " + t.javaClass.simpleName
         }
-
-        runCatching {
-            reader?.setOnImageAvailableListener(null, null)
-            virtualDisplay?.release()
-            reader?.close()
-        }
-
-        val ir = ImageReader.newInstance(capW, capH, android.graphics.PixelFormat.RGBA_8888, 3)
-        reader = ir
-        DetectionBus.captureWidth = capW
-        DetectionBus.captureHeight = capH
-        virtualDisplay = proj.createVirtualDisplay(
-            "framecheck", capW, capH, 160,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            ir.surface, null, worker
-        )
-        frameSeq = 0
-        detector.reset()
-        DetectionBus.post(0, 0, 0, emptyList())
-        ir.setOnImageAvailableListener({ r -> onImage(r) }, worker)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -351,10 +372,10 @@ class FrameCaptureService : Service() {
         val capH: Int
         if (screenW >= screenH) {
             capW = longSide
-            capH = (longSide / ratio).toInt().coerceAtLeast(64)
+            capH = (longSide / ratio).toInt().coerceIn(64, longSide)
         } else {
             capH = longSide
-            capW = (longSide * ratio).toInt().coerceAtLeast(64)
+            capW = (longSide * ratio).toInt().coerceIn(64, longSide)
         }
         DetectionBus.captureWidth = capW
         DetectionBus.captureHeight = capH
@@ -422,13 +443,15 @@ class FrameCaptureService : Service() {
             }
             lastFrameAt = now
 
-            val plane = image.planes[0]
-            val buffer = plane.buffer
+            val planes = image.planes
+            if (planes == null || planes.isEmpty()) return
+            val plane = planes[0]
+            val buffer = plane.buffer ?: return
             val rowStride = plane.rowStride
             val pixelStride = plane.pixelStride
-            val fmt = image.format
             val width = image.width
             val height = image.height
+            if (width <= 0 || height <= 0 || rowStride <= 0 || pixelStride <= 0) return
             val n = width * height
             if (lumBuf.size != n) lumBuf = ByteArray(n)
 

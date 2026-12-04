@@ -237,7 +237,8 @@ class OverlayView(ctx: Context) : View(ctx) {
         val shapes: List<OverlayShape> = DetectionBus.shapes
 
         for (s in shapes) {
-            drawOne(canvas, s)
+            // 旋转瞬间可能拿到旧坐标，裁一下，避免 Canvas 报错
+            runCatching { drawOne(canvas, s) }
         }
 
         // 调试角标：能看到帧就在跑，看不到就是采集没起来
