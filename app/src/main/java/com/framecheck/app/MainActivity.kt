@@ -94,6 +94,7 @@ private fun AppScreen() {
     var targets by remember { mutableStateOf(0) }
     var cost by remember { mutableStateOf(0L) }
     var message by remember { mutableStateOf("") }
+    var starting by remember { mutableStateOf(false) }
 
     // 回到界面时刷新授权状态
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -123,21 +124,20 @@ private fun AppScreen() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val data = result.data
+        starting = false
         if (result.resultCode == android.app.Activity.RESULT_OK && data != null) {
             FrameCaptureService.lastProfile = Profile.values()[profileIndex]
             DetectionBus.requestedProfile = Profile.values()[profileIndex]
             DetectionBus.requestedSensitivity = sensitivity
-            // 先起叠加层，确认它活着，再起录屏，避免两个前台服务抢资源
-            OverlayService.show(ctx)
             message = "正在启动采集…"
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                try {
-                    FrameCaptureService.start(ctx, result.resultCode, data)
-                } catch (t: Throwable) {
-                    message = "启动录屏失败：${t.javaClass.simpleName}"
-                    running = false
-                }
-            }, 350L)
+            try {
+                // 先启动录屏服务（参数先落静态），叠加层由服务自己拉起，
+                // 避免中间窗口期被系统杀进程导致参数丢失
+                FrameCaptureService.start(ctx, result.resultCode, data)
+            } catch (t: Throwable) {
+                message = "启动录屏失败：${t.javaClass.simpleName}"
+                running = false
+            }
         } else {
             message = "已取消录屏授权"
         }
@@ -148,25 +148,31 @@ private fun AppScreen() {
     ) { }
 
     val launchCapture: () -> Unit = {
-        if (!Settings.canDrawOverlays(ctx)) {
+        if (starting) {
+            // 防重复点击，避免并发授权
+        } else if (!Settings.canDrawOverlays(ctx)) {
             message = "请先开启悬浮窗权限"
         } else {
+            starting = true
             if (Build.VERSION.SDK_INT >= 33) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             val mpm = ctx.getSystemService(MediaProjectionManager::class.java)
             try {
                 projectionLauncher.launch(mpm.createScreenCaptureIntent())
             } catch (t: Throwable) {
+                starting = false
                 message = "无法申请录屏：${t.javaClass.simpleName}"
             }
         }
     }
 
     val stopAll: () -> Unit = {
-        FrameCaptureService.stop(ctx)
-        OverlayService.hide(ctx)
+        // 先停录屏（它会自己清理虚拟屏），再撤掉叠加层
+        runCatching { FrameCaptureService.stop(ctx) }
+        runCatching { OverlayService.hide(ctx) }
         running = false
         DetectionBus.running = false
         DetectionBus.shapes = emptyList()
+        DetectionBus.message = ""
     }
 
     // 把 UI 调参推给运行时

@@ -38,8 +38,6 @@ class FrameCaptureService : Service() {
         private const val NOTIF_ID = 1001
         private const val ACTION_START = "com.framecheck.app.START"
         private const val ACTION_STOP = "com.framecheck.app.STOP"
-        private const val EXTRA_RESULT_CODE = "resultCode"
-        private const val EXTRA_RESULT_DATA = "resultData"
 
         const val TARGET_W = 320
         const val TARGET_H = 180
@@ -49,13 +47,28 @@ class FrameCaptureService : Service() {
 
         var lastProfile: Profile? = null
 
+        /**
+         * 不用 Intent extra 传递录屏授权，因为 Android 14+ 对嵌套 Parcelable
+         * 做了严格化，Intent 放进 extra 经常会拿回 null。
+         * 改为静态暂存，服务启动后直接取。同进程，安全。
+         */
+        @Volatile private var pendingResultCode: Int = -1
+        @Volatile private var pendingData: Intent? = null
+
         fun start(ctx: Context, resultCode: Int, data: Intent) {
+            pendingResultCode = resultCode
+            pendingData = data
             val i = Intent(ctx, FrameCaptureService::class.java).apply {
                 action = ACTION_START
-                putExtra(EXTRA_RESULT_CODE, resultCode)
-                putExtra(EXTRA_RESULT_DATA, data)
             }
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+        }
+
+        fun takePending(): Pair<Int, Intent?> {
+            val r = pendingResultCode to pendingData
+            pendingResultCode = -1
+            pendingData = null
+            return r
         }
 
         fun stop(ctx: Context) {
@@ -113,19 +126,28 @@ class FrameCaptureService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val code = intent.getIntExtra(EXTRA_RESULT_CODE, -1)
-                @Suppress("DEPRECATION")
-                val data = intent.getParcelableExtra(EXTRA_RESULT_DATA) as? Intent
+                // 先进入前台，满足 Android 14+ 对 mediaProjection 类型的强校验
+                goForeground()
+
+                val (code, data) = takePending()
                 if (code < 0 || data == null) {
-                    DetectionBus.message = "录屏参数丢失，请重新点击开始"
-                    goForeground()
+                    DetectionBus.message = "录屏授权已失效，请重新点击开始"
+                    DetectionBus.running = false
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                // Android 14+ 要求：必须先 startForeground(mediaProjection) 才能 getMediaProjection
-                goForeground()
-                // 在主线程稍后重建，确保 startForeground 已生效
-                main.post { begin(code, data) }
+                main.post {
+                    try {
+                        begin(code, data)
+                    } catch (t: Throwable) {
+                        // 任何异常都不能让主线程崩溃，否则进程重启、参数全丢
+                        DetectionBus.message = "启动采集异常: " + t.javaClass.simpleName + " " + (t.message ?: "")
+                        DetectionBus.running = false
+                        isRunning = false
+                        cleanup()
+                        stopSelf()
+                    }
+                }
             }
             else -> {
                 // 被系统重建时 intent 可能为 null，直接收尾，不空转
@@ -178,19 +200,24 @@ class FrameCaptureService : Service() {
     }
 
     private fun begin(resultCode: Int, data: Intent) {
+        DetectionBus.message = "步骤1 获取投影…"
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        var err: String? = null
         projection = try {
             mpm.getMediaProjection(resultCode, data)
         } catch (t: Throwable) {
+            err = t.javaClass.simpleName + ": " + (t.message ?: "")
             null
         }
         val proj = projection
         if (proj == null) {
-            DetectionBus.message = "录屏授权失败，请重新开始"
+            DetectionBus.message = "录屏启动失败：" + (err ?: "返回空投影")
+            DetectionBus.running = false
             stopSelf()
             return
         }
         proj.registerCallback(projectionCallback, main)
+        DetectionBus.message = "步骤2 获取屏幕尺寸…"
 
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val real = if (Build.VERSION.SDK_INT >= 30) {
@@ -217,33 +244,50 @@ class FrameCaptureService : Service() {
         val sbH = if (sbId > 0) resources.getDimensionPixelSize(sbId) else 0
         DetectionBusBridge.statusBarHeight = sbH
 
-        // 按屏幕宽高比计算采集尺寸，避免 320x180 与全面屏比例不一致导致坐标错位
+        // 采集尺寸按屏幕宽高比缩放，最长边固定 640，保证比例与屏幕一致
+        val longSide = 640
         val ratio = screenW.toFloat() / screenH.toFloat()
-        var capW = TARGET_H
-        var capH = TARGET_W
-        if (ratio >= 1f) {
-            capH = TARGET_H
-            capW = (capH * ratio).toInt().coerceAtLeast(16)
+        val capW: Int
+        val capH: Int
+        if (screenW >= screenH) {
+            capW = longSide
+            capH = (longSide / ratio).toInt().coerceAtLeast(64)
         } else {
-            capW = TARGET_H
-            capH = (capW / ratio).toInt().coerceAtLeast(16)
+            capH = longSide
+            capW = (longSide * ratio).toInt().coerceAtLeast(64)
         }
         DetectionBus.captureWidth = capW
         DetectionBus.captureHeight = capH
+        DetectionBus.message = "步骤3 创建采集器 ${capW}x${capH}…"
 
-        reader = ImageReader.newInstance(capW, capH, android.graphics.PixelFormat.RGBA_8888, 3)
+        val ir = ImageReader.newInstance(capW, capH, android.graphics.PixelFormat.RGBA_8888, 3)
+        reader = ir
 
-        val density = resources.displayMetrics.densityDpi
-        virtualDisplay = proj.createVirtualDisplay(
-            "framecheck", capW, capH, density,
+        // 密度用 160 固定，避免超大 density 导致虚拟屏创建失败
+        val vd = proj.createVirtualDisplay(
+            "framecheck", capW, capH, 160,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader!!.surface, null, worker
+            ir.surface, null, worker
         )
+        if (vd == null) {
+            DetectionBus.message = "创建虚拟屏幕失败，请重试"
+            DetectionBus.running = false
+            isRunning = false
+            cleanup()
+            stopSelf()
+            return
+        }
+        virtualDisplay = vd
+        DetectionBus.message = "步骤4 监听帧…"
 
         detectionBusReset()
         isRunning = true
         DetectionBus.running = true
-        DetectionBus.message = ""
+        DetectionBus.message = "已开始，等待画面变化"
+
+        // 硬件层面已就绪，现在拉起叠加层，保证两边同时在线
+        runCatching { com.framecheck.app.overlay.OverlayService.show(this) }
+
         lastProfile?.let { detector.profile = it }
 
         reader!!.setOnImageAvailableListener({ r -> onImage(r) }, worker)
@@ -259,6 +303,7 @@ class FrameCaptureService : Service() {
         val image = try {
             r.acquireLatestImage()
         } catch (t: Throwable) {
+            DetectionBus.message = "取帧异常: " + t.javaClass.simpleName
             null
         } ?: return
 
@@ -325,6 +370,9 @@ class FrameCaptureService : Service() {
 
             val shapes = DetectionBusBridge.toShapes(tracks, width, height, screenW, screenH)
             DetectionBus.post(frameSeq, tracks.size, cost, shapes)
+            if (frameSeq == 1L) {
+                DetectionBus.message = "采集正常 ${width}x${height}"
+            }
         } catch (t: Throwable) {
             DetectionBus.message = "帧处理异常: ${t.javaClass.simpleName}"
         } finally {
