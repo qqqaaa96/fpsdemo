@@ -127,6 +127,21 @@ class OverlayService : Service() {
         }
     }
 
+    /** 横竖屏切换时刷新全屏尺寸，否则绘制区域会错位 */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val v = view ?: return
+        val w = wm ?: return
+        runCatching {
+            val lp = v.layoutParams as WindowManager.LayoutParams
+            lp.width = WindowManager.LayoutParams.MATCH_PARENT
+            lp.height = WindowManager.LayoutParams.MATCH_PARENT
+            w.updateViewLayout(v, lp)
+            v.requestLayout()
+            v.invalidate()
+        }
+    }
+
     override fun onDestroy() {
         isShowing = false
         runCatching { view?.let { wm?.removeView(it) } }
@@ -158,20 +173,21 @@ class OverlayView(ctx: Context) : View(ctx) {
 
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = Color.argb(215, 255, 255, 255)
-        strokeWidth = 1.6f * resources.displayMetrics.density
+        color = Color.argb(210, 255, 255, 255)
+        // 线宽减半
+        strokeWidth = 0.8f * resources.displayMetrics.density
     }
 
     private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = Color.argb(235, 255, 255, 255)
-        strokeWidth = 1.8f * resources.displayMetrics.density
+        strokeWidth = 1.1f * resources.displayMetrics.density
     }
 
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = Color.argb(55, 255, 255, 255)
-        strokeWidth = 5f * resources.displayMetrics.density
+        color = Color.argb(45, 255, 255, 255)
+        strokeWidth = 3f * resources.displayMetrics.density
     }
 
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

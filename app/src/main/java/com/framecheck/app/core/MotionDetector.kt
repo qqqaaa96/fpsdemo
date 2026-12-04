@@ -300,17 +300,22 @@ class MotionDetector {
     }
 
     /**
-     * 合并相互靠近或重叠的连通块。
-     * 帧差容易把一个完整目标（如靶子、人）切成几块，
-     * 不合并就会出现一个目标套好几个小框，和示例图不符。
+     * 合并碎块，最终目标是“一个物体一个框”。
+     *
+     * 分两步：
+     * 1. 邻近合并：间隙放大到画面宽度的 4%，把同一物体被打散的器官粘起来。
+     * 2. 包含吞并：小框中心落在某个大框内部，或与大框重叠超过一半，直接并入大框。
+     *    帧差经常把物体内部的纹理单独打成小块，这一步能吃掉绝大部分小框。
      */
     private fun mergeNearby(input: List<Region>): List<Region> {
         if (input.size <= 1) return input
-        val gap = max(2, (w * 0.012f).toInt())
+
+        // 第一步：邻近合并
+        val gap = max(4, (w * 0.04f).toInt())
         var list = input.toMutableList()
         var merged = true
         var guard = 0
-        while (merged && guard++ < 8) {
+        while (merged && guard++ < 12) {
             merged = false
             outer@ for (i in list.indices) {
                 for (j in i + 1 until list.size) {
@@ -322,7 +327,6 @@ class MotionDetector {
                     val nt = min(a.t, b.t)
                     val nr = max(a.r, b.r)
                     val nb = max(a.b, b.b)
-                    // 合并后不能大得离谱，否则会把满屏动全并成一个
                     if ((nr - nl).toLong() * (nb - nt) > w.toLong() * h * 0.5f) continue
                     list[i] = Region(nl, nt, nr, nb, a.area + b.area)
                     list.removeAt(j)
@@ -331,8 +335,40 @@ class MotionDetector {
                 }
             }
         }
+
+        // 第二步：按面积从大到小，小框被大框吞并
         list.sortByDescending { it.area }
-        return list
+        val kept = ArrayList<Region>(list.size)
+        for (r in list) {
+            var absorbed = false
+            for (k in kept.indices) {
+                val big = kept[k]
+                val cx = (r.l + r.r) / 2
+                val cy = (r.t + r.b) / 2
+                // 中心点落在已有大框内
+                val centerInside = cx >= big.l && cx <= big.r && cy >= big.t && cy <= big.b
+                // 或者显著重叠
+                val ox = min(big.r, r.r) - max(big.l, r.l)
+                val oy = min(big.b, r.b) - max(big.t, r.t)
+                val overlapBig = if (ox > 0 && oy > 0)
+                    (ox.toLong() * oy).toFloat() / (r.r - r.l).toFloat() / (r.b - r.t).toFloat()
+                else 0f
+                if (centerInside || overlapBig > 0.55f) {
+                    val nl = min(big.l, r.l)
+                    val nt = min(big.t, r.t)
+                    val nr = max(big.r, r.r)
+                    val nb = max(big.b, r.b)
+                    if ((nr - nl).toLong() * (nb - nt) <= w.toLong() * h * 0.55f) {
+                        kept[k] = Region(nl, nt, nr, nb, big.area + r.area)
+                        absorbed = true
+                        break
+                    }
+                }
+            }
+            if (!absorbed) kept.add(r)
+        }
+        kept.sortByDescending { it.area }
+        return kept
     }
 
     private class Match(val ti: Int, val ri: Int, val score: Float)

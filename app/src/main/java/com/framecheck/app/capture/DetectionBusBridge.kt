@@ -11,8 +11,8 @@ import com.framecheck.app.core.Track
  */
 object DetectionBusBridge {
 
-    /** 拉线原点距顶部的高度占比（相对屏幕高度） */
-    @Volatile var originTopRatio: Float = 0.08f
+    /** 已废弃：线固定从屏幕顶端起，保留字段兼容旧调用 */
+    @Volatile var originTopRatio: Float = 0f
 
     /** 拉线原点水平位置（屏幕宽度比例） */
     @Volatile var originXRatio: Float = 0.5f
@@ -25,10 +25,8 @@ object DetectionBusBridge {
         val sx = screenW.toFloat() / srcW
         val sy = screenH.toFloat() / srcH
 
-        // 原点既要按比例，也要保证在状态栏下方
-        val rawY = screenH * originTopRatio
-        val originY = if (statusBarHeight > 0) maxOf(rawY, statusBarHeight + 8f) else rawY
-        val origin = PointF(screenW * originXRatio, originY)
+        // 线直接从屏幕最顶端起，不做任何避让
+        val origin = PointF(screenW * originXRatio, 0f)
 
         val out = ArrayList<OverlayShape>(tracks.size)
         for (t in tracks) {

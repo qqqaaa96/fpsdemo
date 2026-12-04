@@ -126,6 +126,77 @@ class FrameCaptureService : Service() {
         }
     }
 
+    /** 监听屏幕旋转/折叠屏尺寸变化，重建虚拟屏以适配横屏 */
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != android.view.Display.DEFAULT_DISPLAY) return
+            main.post { maybeResizeForRotation() }
+        }
+    }
+
+    private fun currentScreenSize(): IntArray {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.currentWindowMetrics.bounds
+            intArrayOf(b.width(), b.height())
+        } else {
+            val m = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(m)
+            intArrayOf(m.widthPixels, m.heightPixels)
+        }
+    }
+
+    private fun maybeResizeForRotation() {
+        val proj = projection ?: return
+        if (!isRunning) return
+        val size = currentScreenSize()
+        val nw = size[0]
+        val nh = size[1]
+        if (nw <= 0 || nh <= 0) return
+        // 宽高都没变就不用管
+        if (nw == screenW && nh == screenH) return
+
+        screenW = nw
+        screenH = nh
+        DetectionBus.screenWidth = nw
+        DetectionBus.screenHeight = nh
+
+        val longSide = 640
+        val ratio = nw.toFloat() / nh.toFloat()
+        val capW: Int
+        val capH: Int
+        if (nw >= nh) {
+            capW = longSide
+            capH = (longSide / ratio).toInt().coerceAtLeast(64)
+        } else {
+            capH = longSide
+            capW = (longSide * ratio).toInt().coerceAtLeast(64)
+        }
+
+        runCatching {
+            reader?.setOnImageAvailableListener(null, null)
+            virtualDisplay?.release()
+            reader?.close()
+        }
+
+        val ir = ImageReader.newInstance(capW, capH, android.graphics.PixelFormat.RGBA_8888, 3)
+        reader = ir
+        DetectionBus.captureWidth = capW
+        DetectionBus.captureHeight = capH
+        virtualDisplay = proj.createVirtualDisplay(
+            "framecheck", capW, capH, 160,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            ir.surface, null, worker
+        )
+        frameSeq = 0
+        detector.reset()
+        DetectionBus.post(0, 0, 0, emptyList())
+        ir.setOnImageAvailableListener({ r -> onImage(r) }, worker)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -133,6 +204,11 @@ class FrameCaptureService : Service() {
         workerThread = HandlerThread("frame-worker").also { it.start() }
         worker = Handler(workerThread.looper)
         createChannel()
+        // 注册显示变化监听，用于横竖屏切换时重建虚拟屏
+        runCatching {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            dm.registerDisplayListener(displayListener, main)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -257,16 +333,7 @@ class FrameCaptureService : Service() {
         proj.registerCallback(projectionCallback, main)
         DetectionBus.message = "步骤2 获取屏幕尺寸…"
 
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val real = if (Build.VERSION.SDK_INT >= 30) {
-            val b = wm.currentWindowMetrics.bounds
-            intArrayOf(b.width(), b.height())
-        } else {
-            val m = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(m)
-            intArrayOf(m.widthPixels, m.heightPixels)
-        }
+        val real = currentScreenSize()
         screenW = real[0]
         screenH = real[1]
         if (screenW <= 0 || screenH <= 0) {
@@ -276,11 +343,6 @@ class FrameCaptureService : Service() {
         }
         DetectionBus.screenWidth = screenW
         DetectionBus.screenHeight = screenH
-
-        // 取状态栏高度，决定拉线原点不能钻进状态栏
-        val sbId = resources.getIdentifier("status_bar_height", "dimen", "android")
-        val sbH = if (sbId > 0) resources.getDimensionPixelSize(sbId) else 0
-        DetectionBusBridge.statusBarHeight = sbH
 
         // 采集尺寸按屏幕宽高比缩放，最长边固定 640，保证比例与屏幕一致
         val longSide = 640
@@ -443,6 +505,10 @@ class FrameCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            dm.unregisterDisplayListener(displayListener)
+        }
         worker.removeCallbacksAndMessages(null)
         runCatching { workerThread.quitSafely() }
         super.onDestroy()
