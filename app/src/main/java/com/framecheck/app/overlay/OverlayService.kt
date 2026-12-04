@@ -133,7 +133,7 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_FULLSCREEN or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -256,30 +256,29 @@ class OverlayView(ctx: Context) : View(ctx) {
         super.onDraw(canvas)
         val shapes: List<OverlayShape> = DetectionBus.shapes
 
-        // 用 View 实际尺寸做缩放基准，横竖屏切换后自动跟随
+        // shapes 已经是屏幕像素坐标，只需按 View 与上报屏幕尺寸的比例做一次微调
         val vw = width.toFloat()
         val vh = height.toFloat()
-        val srcW = DetectionBus.captureWidth
-        val srcH = DetectionBus.captureHeight
+        val sw = DetectionBus.screenWidth.toFloat()
+        val sh = DetectionBus.screenHeight.toFloat()
+        // 比例一般就是 1.0，旋转瞬间可能短暂不为 1，用来抵消窗口与实际屏幕的差
+        val kx = if (sw > 0f && vw > 0f) vw / sw else 1f
+        val ky = if (sh > 0f && vh > 0f) vh / sh else 1f
 
         for (s in shapes) {
-            runCatching {
-                if (vw > 0f && vh > 0f && srcW > 0 && srcH > 0) {
-                    drawScaled(canvas, s, vw, vh, srcW, srcH)
-                } else {
-                    drawOne(canvas, s)
-                }
-            }
+            runCatching { drawScaled(canvas, s, kx, ky, vw) }
         }
 
         // 调试角标：能看到帧就在跑，看不到就是采集没起来
         if (DEBUG_HUD) {
             val dp = resources.displayMetrics.density
             debugPaint.textSize = 11f * resources.displayMetrics.scaledDensity
-            val txt = "F${DetectionBus.frameCount}  T${DetectionBus.activeTargets}  ${DetectionBus.costMs}ms  ${DetectionBus.captureWidth}x${DetectionBus.captureHeight}"
+            val txt = "F${DetectionBus.frameCount} T${DetectionBus.activeTargets} ${DetectionBus.costMs}ms 采集${DetectionBus.captureWidth}x${DetectionBus.captureHeight}"
+            val txt2 = "屏${DetectionBus.screenWidth}x${DetectionBus.screenHeight} 视图${width}x${height} k=${String.format("%.3f", kx)},${String.format("%.3f", ky)}"
             canvas.drawText(txt, 12f * dp, 46f * dp, debugPaint)
+            canvas.drawText(txt2, 12f * dp, 62f * dp, debugPaint)
             if (DetectionBus.message.isNotEmpty()) {
-                canvas.drawText(DetectionBus.message, 12f * dp, 62f * dp, debugPaint)
+                canvas.drawText(DetectionBus.message, 12f * dp, 78f * dp, debugPaint)
             }
         }
     }
@@ -291,17 +290,16 @@ class OverlayView(ctx: Context) : View(ctx) {
     private fun drawScaled(
         canvas: Canvas,
         s: OverlayShape,
-        vw: Float, vh: Float,
-        srcW: Int, srcH: Int
+        kx: Float,
+        ky: Float,
+        vw: Float
     ) {
-        val sx = vw / srcW
-        val sy = vh / srcH
         val box = s.box
         boxRect.set(
-            box.left * sx,
-            box.top * sy,
-            box.right * sx,
-            box.bottom * sy
+            box.left * kx,
+            box.top * ky,
+            box.right * kx,
+            box.bottom * ky
         )
         if (boxRect.width() < 2f || boxRect.height() < 2f) return
 

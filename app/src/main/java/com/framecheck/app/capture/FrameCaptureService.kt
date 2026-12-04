@@ -137,10 +137,15 @@ class FrameCaptureService : Service() {
         }
     }
 
+    /**
+     * 取整屏物理尺寸。
+     * 注意用 getRealMetrics（含系统栏），与 MediaProjection 录制范围一致，
+     * 否则坐标映射会整体偏移。
+     */
     private fun currentScreenSize(): IntArray {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         return if (Build.VERSION.SDK_INT >= 30) {
-            val b = wm.currentWindowMetrics.bounds
+            val b = wm.maximumWindowMetrics.bounds
             intArrayOf(b.width(), b.height())
         } else {
             val m = DisplayMetrics()
@@ -154,10 +159,17 @@ class FrameCaptureService : Service() {
      * 横竖屏切换时重建虚拟屏以适配新方向。
      * 全程在 worker 线程执行，任何异常都只记录、不崩溃。
      */
+    /**
+     * 横竖屏切换时调整采集尺寸。
+     *
+     * 关键：MediaProjection 授权只能创建一次 VirtualDisplay，
+     * 旋转后重新 createVirtualDisplay 会抛 SecurityException。
+     * 正确做法是对已有 VirtualDisplay 调 resize()。
+     */
     private fun maybeResizeForRotation() {
         try {
-            val proj = projection ?: return
             if (!isRunning) return
+            val vd = virtualDisplay ?: return
 
             val size = currentScreenSize()
             val nw = size[0]
@@ -177,25 +189,15 @@ class FrameCaptureService : Service() {
                 capW = (longSide * ratio).toInt().coerceIn(64, longSide)
             }
 
-            // 先停掉旧监听，避免关闭时还有回调
             runCatching { reader?.setOnImageAvailableListener(null, null) }
 
             val ir = ImageReader.newInstance(capW, capH, android.graphics.PixelFormat.RGBA_8888, 3)
-            val newVd = proj.createVirtualDisplay(
-                "framecheck", capW, capH, 160,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                ir.surface, null, worker
-            )
-            if (newVd == null) {
-                ir.close()
-                return
-            }
 
-            // 新屏创建成功后才释放旧的
-            val oldVd = virtualDisplay
+            // 先换 surface 再 resize，顺序反过来部分机型会拿到旧缓冲
+            runCatching { vd.surface = ir.surface }
+            runCatching { vd.resize(capW, capH, 160) }
+
             val oldReader = reader
-
-            virtualDisplay = newVd
             reader = ir
             screenW = nw
             screenH = nh
@@ -209,12 +211,9 @@ class FrameCaptureService : Service() {
             DetectionBus.post(0, 0, 0, emptyList())
             ir.setOnImageAvailableListener({ r -> onImage(r) }, worker)
 
-            // 最后再释放旧的，确保上面换引用已完成
-            runCatching { oldVd?.release() }
             runCatching { oldReader?.close() }
         } catch (t: Throwable) {
-            // 重建失败不能让进程挂掉，保持旧屏能跑就跑
-            DetectionBus.message = "旋转适配失败: " + t.javaClass.simpleName
+            DetectionBus.message = "旋转适配失败: " + t.javaClass.simpleName + " " + (t.message ?: "")
         }
     }
 
