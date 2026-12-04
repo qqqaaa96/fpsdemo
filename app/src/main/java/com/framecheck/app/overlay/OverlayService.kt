@@ -49,6 +49,32 @@ class OverlayService : Service() {
     private var wm: WindowManager? = null
     private var view: OverlayView? = null
 
+    /**
+     * Service 不是 Activity，不会自动收到 onConfigurationChanged。
+     * 必须手动注册 ComponentCallbacks 才能感知旋转。
+     */
+    private val configCallbacks = object : android.content.ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+            val v = view ?: return
+            val w = wm ?: return
+            runCatching {
+                val lp = v.layoutParams as WindowManager.LayoutParams
+                lp.width = WindowManager.LayoutParams.MATCH_PARENT
+                lp.height = WindowManager.LayoutParams.MATCH_PARENT
+                w.updateViewLayout(v, lp)
+                v.requestLayout()
+                v.invalidate()
+            }
+        }
+
+        override fun onLowMemory() {}
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        runCatching { registerComponentCallbacks(configCallbacks) }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -127,23 +153,9 @@ class OverlayService : Service() {
         }
     }
 
-    /** 横竖屏切换时刷新全屏尺寸，否则绘制区域会错位 */
-    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
-        super.onConfigurationChanged(newConfig)
-        val v = view ?: return
-        val w = wm ?: return
-        runCatching {
-            val lp = v.layoutParams as WindowManager.LayoutParams
-            lp.width = WindowManager.LayoutParams.MATCH_PARENT
-            lp.height = WindowManager.LayoutParams.MATCH_PARENT
-            w.updateViewLayout(v, lp)
-            v.requestLayout()
-            v.invalidate()
-        }
-    }
-
     override fun onDestroy() {
         isShowing = false
+        runCatching { unregisterComponentCallbacks(configCallbacks) }
         runCatching { view?.let { wm?.removeView(it) } }
         view = null
         wm = null
@@ -221,6 +233,14 @@ class OverlayView(ctx: Context) : View(ctx) {
         }
     }
 
+    /** 窗口尺寸变化（含横竖屏切换）时，强制重算并重绘 */
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        lastDrawnFrame = -1L
+        lastDrawnCount = -1
+        invalidate()
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         removeCallbacks(ticker)
@@ -236,9 +256,20 @@ class OverlayView(ctx: Context) : View(ctx) {
         super.onDraw(canvas)
         val shapes: List<OverlayShape> = DetectionBus.shapes
 
+        // 用 View 实际尺寸做缩放基准，横竖屏切换后自动跟随
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        val srcW = DetectionBus.captureWidth
+        val srcH = DetectionBus.captureHeight
+
         for (s in shapes) {
-            // 旋转瞬间可能拿到旧坐标，裁一下，避免 Canvas 报错
-            runCatching { drawOne(canvas, s) }
+            runCatching {
+                if (vw > 0f && vh > 0f && srcW > 0 && srcH > 0) {
+                    drawScaled(canvas, s, vw, vh, srcW, srcH)
+                } else {
+                    drawOne(canvas, s)
+                }
+            }
         }
 
         // 调试角标：能看到帧就在跑，看不到就是采集没起来
@@ -250,6 +281,45 @@ class OverlayView(ctx: Context) : View(ctx) {
             if (DetectionBus.message.isNotEmpty()) {
                 canvas.drawText(DetectionBus.message, 12f * dp, 62f * dp, debugPaint)
             }
+        }
+    }
+
+    /**
+     * 按 View 当前宽高重新映射采集坐标。
+     * 横竖屏切换时 View 尺寸会自动变，这里不需要任何预处理。
+     */
+    private fun drawScaled(
+        canvas: Canvas,
+        s: OverlayShape,
+        vw: Float, vh: Float,
+        srcW: Int, srcH: Int
+    ) {
+        val sx = vw / srcW
+        val sy = vh / srcH
+        val box = s.box
+        boxRect.set(
+            box.left * sx,
+            box.top * sy,
+            box.right * sx,
+            box.bottom * sy
+        )
+        if (boxRect.width() < 2f || boxRect.height() < 2f) return
+
+        // 线从屏幕最顶端起
+        val fromX = vw * 0.5f
+        val toX = (boxRect.left + boxRect.right) * 0.5f
+        val toY = boxRect.top
+
+        canvas.drawLine(fromX, 0f, toX, toY, linePaint)
+        canvas.drawCircle(fromX, 0f, 1.6f * resources.displayMetrics.density, dotPaint)
+
+        canvas.drawRoundRect(boxRect, round, round, glowPaint)
+        canvas.drawRoundRect(boxRect, round, round, boxPaint)
+        drawCorners(canvas, boxRect)
+
+        labelPaint.color = Color.argb(if (s.fresh) 235 else 160, 255, 255, 255)
+        if (boxRect.top > 12f * resources.displayMetrics.density) {
+            canvas.drawText(s.id.toString(), boxRect.left, boxRect.top - 4f * resources.displayMetrics.density, labelPaint)
         }
     }
 
