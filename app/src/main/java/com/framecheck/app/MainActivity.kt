@@ -143,24 +143,39 @@ private fun AppScreen() {
         }
     }
 
+    val requestProjectionNow: () -> Unit = {
+        val mpm = ctx.getSystemService(MediaProjectionManager::class.java)
+        try {
+            projectionLauncher.launch(mpm.createScreenCaptureIntent())
+        } catch (t: Throwable) {
+            starting = false
+            message = "无法申请录屏：${t.javaClass.simpleName}"
+        }
+    }
+
+    // 通知权限回调里接着拉录屏授权，保证串行，不两个 Activity 抢夺
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { }
+    ) {
+        // 不管用户授不授通知，都要继续录屏流程
+        requestProjectionNow()
+    }
 
     val launchCapture: () -> Unit = {
         if (starting) {
-            // 防重复点击，避免并发授权
+            // 防重复点击
         } else if (!Settings.canDrawOverlays(ctx)) {
             message = "请先开启悬浮窗权限"
         } else {
             starting = true
-            if (Build.VERSION.SDK_INT >= 33) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            val mpm = ctx.getSystemService(MediaProjectionManager::class.java)
-            try {
-                projectionLauncher.launch(mpm.createScreenCaptureIntent())
-            } catch (t: Throwable) {
-                starting = false
-                message = "无法申请录屏：${t.javaClass.simpleName}"
+            message = ""
+            // 只在没通知权限时申请，且必须等它返回后再拉录屏授权
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                requestProjectionNow()
             }
         }
     }

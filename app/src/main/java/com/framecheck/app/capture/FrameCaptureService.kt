@@ -64,6 +64,7 @@ class FrameCaptureService : Service() {
             pendingResultCode = resultCode
             pendingData = data
             consumed = false
+            com.framecheck.app.core.DetectionBus.running = false
             val i = Intent(ctx, FrameCaptureService::class.java).apply {
                 action = ACTION_START
             }
@@ -86,6 +87,9 @@ class FrameCaptureService : Service() {
             pendingData = null
             consumed = false
         }
+
+        /** 当前暂存状态，用于诊断 */
+        fun pendingDebug(): String = "code=" + pendingResultCode + " data=" + (if (pendingData == null) "null" else "ok") + " consumed=" + consumed
 
         fun stop(ctx: Context) {
             val i = Intent(ctx, FrameCaptureService::class.java).apply { action = ACTION_STOP }
@@ -152,10 +156,11 @@ class FrameCaptureService : Service() {
 
                 val (code, data) = peekPending()
                 if (code < 0 || data == null) {
-                    DetectionBus.message = "未拿到录屏授权，请回到应用重新点开始"
+                    DetectionBus.message = "授权缺失[" + pendingDebug() + "]"
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                DetectionBus.message = "授权已收到[" + pendingDebug() + "]"
 
                 // 只允许消费一次，防止重复投递重复创建虚拟屏
                 if (!markConsumed()) {
