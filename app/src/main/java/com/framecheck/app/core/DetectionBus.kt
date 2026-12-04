@@ -2,7 +2,6 @@ package com.framecheck.app.core
 
 import android.content.Context
 import android.graphics.Rect
-import java.util.concurrent.CopyOnWriteArrayList
 
 /** 一条叠加层渲染所需的线框数据（屏幕像素坐标） */
 class OverlayShape(
@@ -31,27 +30,18 @@ object DetectionBus {
     @Volatile var screenWidth: Int = 0
     @Volatile var screenHeight: Int = 0
 
-    /** 当前需要绘制的形状，后期换成不可变列表整体替换以保证线程安全 */
+    /** 实际采集尺寸（与屏幕同比例） */
+    @Volatile var captureWidth: Int = 0
+    @Volatile var captureHeight: Int = 0
+
+    /** 当前需要绘制的形状。整体替换引用，读端无锁 */
     @Volatile var shapes: List<OverlayShape> = emptyList()
-
-    private val listeners = CopyOnWriteArrayList<() -> Unit>()
-
-    fun addListener(l: () -> Unit) {
-        listeners.add(l)
-    }
-
-    fun removeListener(l: () -> Unit) {
-        listeners.remove(l)
-    }
 
     fun post(frame: Long, targets: Int, cost: Long, newShapes: List<OverlayShape>) {
         frameCount = frame
         activeTargets = targets
         costMs = cost
         shapes = newShapes
-        for (l in listeners) {
-            runCatching { l() }
-        }
     }
 
     fun resetAll() {

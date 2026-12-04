@@ -1,5 +1,9 @@
 package com.framecheck.app.overlay
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -26,11 +30,15 @@ import com.framecheck.app.core.OverlayShape
 class OverlayService : Service() {
 
     companion object {
+        private const val CHANNEL_ID = "framecheck_overlay"
+        private const val NOTIF_ID = 1002
+
         @Volatile var isShowing = false
             private set
 
         fun show(ctx: Context) {
-            ctx.startService(Intent(ctx, OverlayService::class.java))
+            val i = Intent(ctx, OverlayService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
 
         fun hide(ctx: Context) {
@@ -40,12 +48,46 @@ class OverlayService : Service() {
 
     private var wm: WindowManager? = null
     private var view: OverlayView? = null
-    private val main = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onCreate() {
-        super.onCreate()
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 必须立即提升前台，否则 5 秒内未 startForeground 会 ANR/崩溃
+        goForeground()
+        ensureView()
+        return START_STICKY
+    }
+
+    private fun goForeground() {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CHANNEL_ID) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "叠加层", NotificationManager.IMPORTANCE_LOW).apply {
+                    setShowBadge(false)
+                }
+            )
+        }
+        val pi = PendingIntent.getActivity(
+            this, 0, Intent(this, com.framecheck.app.MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val b = if (Build.VERSION.SDK_INT >= 26) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        val n = b.setContentTitle("帧查兵叠加层运行中")
+            .setContentText("线条与方框绘制中")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentIntent(pi)
+            .setOngoing(true)
+            .build()
+        startForeground(NOTIF_ID, n)
+    }
+
+    private fun ensureView() {
+        if (view != null) return
         if (!android.provider.Settings.canDrawOverlays(this)) {
             stopSelf()
             return
@@ -87,16 +129,32 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         isShowing = false
-        main.removeCallbacksAndMessages(null)
         runCatching { view?.let { wm?.removeView(it) } }
         view = null
         wm = null
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(Service.STOP_FOREGROUND_REMOVE)
+            else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
         super.onDestroy()
     }
 }
 
 /** 实际绘制层 */
 class OverlayView(ctx: Context) : View(ctx) {
+
+    companion object {
+        /** 改成 false 就不显示左上角调试信息 */
+        const val DEBUG_HUD = true
+    }
+
+    private val debugPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(235, 0, 255, 140)
+        isFakeBoldText = true
+    }
 
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -130,10 +188,20 @@ class OverlayView(ctx: Context) : View(ctx) {
     private val round = 4f * resources.displayMetrics.density
     private val boxRect = RectF()
 
+    private var lastDrawnFrame = -1L
+    private var lastDrawnCount = -1
+
     private val ticker = object : Runnable {
         override fun run() {
-            invalidate()
-            postDelayed(this, 33)
+            // 只有帧号或目标数变化时才重绘，避免无谓耗电
+            val f = DetectionBus.frameCount
+            val c = DetectionBus.shapes.size
+            if (f != lastDrawnFrame || c != lastDrawnCount) {
+                lastDrawnFrame = f
+                lastDrawnCount = c
+                invalidate()
+            }
+            postDelayed(this, 16)
         }
     }
 
@@ -151,10 +219,20 @@ class OverlayView(ctx: Context) : View(ctx) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val shapes: List<OverlayShape> = DetectionBus.shapes
-        if (shapes.isEmpty()) return
 
         for (s in shapes) {
             drawOne(canvas, s)
+        }
+
+        // 调试角标：能看到帧就在跑，看不到就是采集没起来
+        if (DEBUG_HUD) {
+            val dp = resources.displayMetrics.density
+            debugPaint.textSize = 11f * resources.displayMetrics.scaledDensity
+            val txt = "F${DetectionBus.frameCount}  T${DetectionBus.activeTargets}  ${DetectionBus.costMs}ms  ${DetectionBus.captureWidth}x${DetectionBus.captureHeight}"
+            canvas.drawText(txt, 12f * dp, 46f * dp, debugPaint)
+            if (DetectionBus.message.isNotEmpty()) {
+                canvas.drawText(DetectionBus.message, 12f * dp, 62f * dp, debugPaint)
+            }
         }
     }
 
@@ -175,9 +253,11 @@ class OverlayView(ctx: Context) : View(ctx) {
         // 四角加粗，模仿机械描框
         drawCorners(canvas, boxRect)
 
-        // 编号
-        labelPaint.alpha = if (s.fresh) 230 else 150
-        canvas.drawText("${s.id}", boxRect.left, boxRect.top - 3f * resources.displayMetrics.density, labelPaint)
+        // 编号（直接改 color 的 alpha，不要与 labelPaint.alpha 混用）
+        labelPaint.color = Color.argb(if (s.fresh) 235 else 160, 255, 255, 255)
+        if (boxRect.top > 12f * resources.displayMetrics.density) {
+            canvas.drawText(s.id.toString(), boxRect.left, boxRect.top - 4f * resources.displayMetrics.density, labelPaint)
+        }
     }
 
     private fun drawCorners(canvas: Canvas, r: RectF) {

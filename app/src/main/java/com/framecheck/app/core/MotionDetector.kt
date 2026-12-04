@@ -22,8 +22,8 @@ class MotionDetector {
 
     var profile: Profile = Profile.BALANCED
         set(value) {
+            // 不调用 reset()：切档时保留已有追踪，避免画面瞬间清空
             field = value
-            reset()
         }
 
     /** 灵敏度 0.5f ~ 2.0f，1.0 为标准；值越大越灵敏 */
@@ -46,6 +46,7 @@ class MotionDetector {
     private var head = 0
     private var frameIndex = 0
     private var initialized = false
+    private var fillFrames = 0
 
     private var labelMap: IntArray = IntArray(0)
     private var mask: ByteArray = ByteArray(0)
@@ -54,11 +55,12 @@ class MotionDetector {
     private val tracks = ArrayList<Track>()
     private var nextId = 1
 
-    private val minHitFrames = 2
+    private val minHitFrames = 1
 
     fun reset() {
         tracks.clear()
         initialized = false
+        fillFrames = 0
         frameIndex = 0
         nextId = 1
     }
@@ -68,7 +70,21 @@ class MotionDetector {
     fun activeTracks(nowMs: Long): List<Track> {
         val out = ArrayList<Track>(tracks.size)
         for (t in tracks) {
-            if (t.hitCount >= minHitFrames && isActive(t, nowMs)) out.add(t)
+            if (t.hitCount >= minHitFrames && isActive(t, nowMs)) {
+                // 拷贝快照，避免跨线程读取时 Rect 被下一帧修改
+                out.add(
+                    Track(
+                        id = t.id,
+                        rect = Rect(t.rect),
+                        lastSeenFrame = t.lastSeenFrame,
+                        lastMoveFrame = t.lastMoveFrame,
+                        age = t.age,
+                        hitCount = t.hitCount,
+                        lastSeenAt = t.lastSeenAt,
+                        lastMoveAt = t.lastMoveAt
+                    )
+                )
+            }
         }
         return out
     }
@@ -115,13 +131,16 @@ class MotionDetector {
         System.arraycopy(lum, 0, cur(), 0, n)
         frameIndex++
 
-        if (!initialized) {
+        // 前两帧只填历史缓冲，不做差分，避免 prev2 全零造成的整屏误报
+        if (fillFrames < 2) {
+            fillFrames++
             initialized = true
             advance()
             return emptyList()
         }
 
         val thr = (profile.diffThreshold / sensitivity).toInt().coerceIn(4, 90)
+        // minArea：最少变化像素数。按总像素比例算，但不低于 4
         val minArea = max(4, (w * h * profile.minAreaRatio / sensitivity).toInt())
 
         buildMask(thr)
@@ -162,32 +181,23 @@ class MotionDetector {
         val y1 = (h * roiBottom).toInt().coerceIn(y0 + 1, h)
         val thr2 = (thr * 0.55f).toInt()
 
-        for (y in 0 until h) {
+        // 全图先清零，避免 ROI 外残留上一帧的旧标记
+        java.util.Arrays.fill(mask, 0)
+        for (y in y0 until y1) {
             val row = y * w
-            if (y < y0 || y >= y1) {
-                java.util.Arrays.fill(mask, row, row + w, 0)
-                continue
-            }
-            for (x in 0 until w) {
+            for (x in x0 until x1) {
                 val idx = row + x
-                if (x < x0 || x >= x1) {
-                    mask[idx] = 0
-                    continue
-                }
+                if (mask[idx].toInt() != 0) continue
                 val vc = (c[idx].toInt() and 0xFF) - offset
                 val d1 = abs(vc - (p[idx].toInt() and 0xFF))
-                if (d1 < thr) {
-                    mask[idx] = 0
-                } else {
-                    val d2 = abs(vc - (p2[idx].toInt() and 0xFF))
-                    mask[idx] = if (d2 >= thr2) 1 else 0
-                }
+                if (d1 < thr) continue
+                val d2 = abs(vc - (p2[idx].toInt() and 0xFF))
+                if (d2 >= thr2) mask[idx] = 1
             }
         }
     }
 
     private class Region(val l: Int, val t: Int, val r: Int, val b: Int, val area: Int) {
-        val rect: Rect get() = Rect(l, t, r, b)
         val cx: Float get() = (l + r) * 0.5f
         val cy: Float get() = (t + b) * 0.5f
     }
@@ -264,7 +274,7 @@ class MotionDetector {
         }
 
         val out = ArrayList<Region>()
-        val maxBoxArea = w.toLong() * h * 0.45f
+        val maxBoxArea = w.toLong() * h * 0.55f
         for (i in 1..count) {
             if (!seen[i] || area[i] < 2) continue
             var l = minX[i]
@@ -274,7 +284,11 @@ class MotionDetector {
             val bw = (r - l).toLong()
             val bh = (b - t).toLong()
             if (bw * bh > maxBoxArea) continue
-            if (bw < 2 && bh < 2) continue
+            // 至少在某个方向上有一定尺寸，避免单像素噪点
+            if (bw <= 1 && bh <= 1) continue
+            // 填充密度过滤：稀疏的零星点（如草叶尖抖动）丢弃
+            val fill = area[i].toFloat() / (bw * bh).toFloat()
+            if (bw * bh >= 24 && fill < 0.12f) continue
             l = max(0, l - 1)
             t = max(0, t - 1)
             r = min(w, r + 1)
@@ -282,7 +296,43 @@ class MotionDetector {
             out.add(Region(l, t, r, b, area[i]))
         }
         out.sortByDescending { it.area }
-        return out
+        return mergeNearby(out)
+    }
+
+    /**
+     * 合并相互靠近或重叠的连通块。
+     * 帧差容易把一个完整目标（如靶子、人）切成几块，
+     * 不合并就会出现一个目标套好几个小框，和示例图不符。
+     */
+    private fun mergeNearby(input: List<Region>): List<Region> {
+        if (input.size <= 1) return input
+        val gap = max(2, (w * 0.012f).toInt())
+        var list = input.toMutableList()
+        var merged = true
+        var guard = 0
+        while (merged && guard++ < 8) {
+            merged = false
+            outer@ for (i in list.indices) {
+                for (j in i + 1 until list.size) {
+                    val a = list[i]
+                    val b = list[j]
+                    if (a.r + gap < b.l || b.r + gap < a.l) continue
+                    if (a.b + gap < b.t || b.b + gap < a.t) continue
+                    val nl = min(a.l, b.l)
+                    val nt = min(a.t, b.t)
+                    val nr = max(a.r, b.r)
+                    val nb = max(a.b, b.b)
+                    // 合并后不能大得离谱，否则会把满屏动全并成一个
+                    if ((nr - nl).toLong() * (nb - nt) > w.toLong() * h * 0.5f) continue
+                    list[i] = Region(nl, nt, nr, nb, a.area + b.area)
+                    list.removeAt(j)
+                    merged = true
+                    break@outer
+                }
+            }
+        }
+        list.sortByDescending { it.area }
+        return list
     }
 
     private class Match(val ti: Int, val ri: Int, val score: Float)
@@ -291,19 +341,19 @@ class MotionDetector {
         val p = profile
         val used = BooleanArray(regions.size)
         val matched = BooleanArray(tracks.size)
-        val maxDist = max(12f, w * 0.35f)
+        // 放宽匹配距离，避免快速移动的目标每帧都被当成新目标
+        val maxDist = max(24f, w * 0.75f)
         val pairs = ArrayList<Match>()
 
         for (ti in tracks.indices) {
             val tr = tracks[ti]
             for (ri in regions.indices) {
-                if (regions[ri].area < minArea) continue
                 val rg = regions[ri]
-                val iou = iou(tr.rect, rg.rect)
+                val iou = iouRegion(tr.rect, rg)
                 val dx = tr.rect.centerX() - rg.cx
                 val dy = tr.rect.centerY() - rg.cy
                 val dist = kotlin.math.sqrt(dx * dx + dy * dy)
-                if (iou > 0.04f || dist < maxDist) {
+                if (iou > 0.02f || dist < maxDist) {
                     val score = iou * 2f + (1f - (dist / maxDist)).coerceIn(0f, 1f)
                     pairs.add(Match(ti, ri, score))
                 }
@@ -312,32 +362,37 @@ class MotionDetector {
         pairs.sortByDescending { it.score }
 
         val smooth = 0.55f
-        val moveThreshold = max(1.5f, w * 0.005f)
+        // 平滑会吃掉 45% 的位移，所以阈值要按平滑后比例补偿
+        val rawThreshold = max(1.2f, w * 0.004f)
+        val moveThreshold = rawThreshold * (1f - smooth)
 
         for (m in pairs) {
             if (matched[m.ti] || used[m.ri]) continue
             val tr = tracks[m.ti]
             val rg = regions[m.ri]
-            if (movement(tr.rect, rg.rect) >= moveThreshold) tr.lastMoveFrame = frameIndex
+            if (movementRegion(tr.rect, rg) >= moveThreshold) {
+                tr.lastMoveFrame = frameIndex
+                tr.lastMoveAt = nowMs
+            }
             tr.rect = Rect(
-                (tr.rect.left * (1 - smooth) + rg.rect.left * smooth).toInt(),
-                (tr.rect.top * (1 - smooth) + rg.rect.top * smooth).toInt(),
-                (tr.rect.right * (1 - smooth) + rg.rect.right * smooth).toInt(),
-                (tr.rect.bottom * (1 - smooth) + rg.rect.bottom * smooth).toInt()
+                (tr.rect.left * (1 - smooth) + rg.l * smooth).toInt(),
+                (tr.rect.top * (1 - smooth) + rg.t * smooth).toInt(),
+                (tr.rect.right * (1 - smooth) + rg.r * smooth).toInt(),
+                (tr.rect.bottom * (1 - smooth) + rg.b * smooth).toInt()
             )
             tr.lastSeenFrame = frameIndex
+            tr.lastSeenAt = nowMs
             tr.hitCount++
             matched[m.ti] = true
             used[m.ri] = true
         }
 
-        // 未匹配：超过遗忘时间则移除
-        val forgetFrames = (p.forgetMs / 33L).coerceAtLeast(3L)
+        // 未匹配：按真实时间遗忘，不再用帧数估算
         val it = tracks.iterator()
         while (it.hasNext()) {
             val tr = it.next()
             if (tr.lastSeenFrame == frameIndex) continue
-            if ((frameIndex - tr.lastSeenFrame).toLong() > forgetFrames) it.remove()
+            if (nowMs - tr.lastSeenAt > p.forgetMs) it.remove()
         }
 
         // 新增目标
@@ -348,14 +403,36 @@ class MotionDetector {
             tracks.add(
                 Track(
                     id = nextId++,
-                    rect = regions[ri].rect,
+                    rect = Rect(regions[ri].l, regions[ri].t, regions[ri].r, regions[ri].b),
                     lastSeenFrame = frameIndex,
                     lastMoveFrame = frameIndex,
                     age = frameIndex,
-                    hitCount = 1
+                    hitCount = 1,
+                    lastSeenAt = nowMs,
+                    lastMoveAt = nowMs
                 )
             )
         }
+    }
+
+    private fun iouRegion(a: Rect, b: Region): Float {
+        val l = max(a.left, b.l)
+        val t = max(a.top, b.t)
+        val r = min(a.right, b.r)
+        val bo = min(a.bottom, b.b)
+        if (r <= l || bo <= t) return 0f
+        val inter = (r - l).toLong() * (bo - t)
+        val union = a.width().toLong() * a.height() +
+            (b.r - b.l).toLong() * (b.b - b.t) - inter
+        return if (union <= 0) 0f else inter.toFloat() / union
+    }
+
+    private fun movementRegion(a: Rect, b: Region): Float {
+        val dx = abs((a.centerX() - b.cx))
+        val dy = abs((a.centerY() - b.cy))
+        val dw = abs((a.width() - (b.r - b.l)).toFloat()) * 0.5f
+        val dh = abs((a.height() - (b.b - b.t)).toFloat()) * 0.5f
+        return max(max(dx, dy), max(dw, dh))
     }
 
     private fun movement(a: Rect, b: Rect): Float {
@@ -379,7 +456,6 @@ class MotionDetector {
 
     /** 目标是否还在“活跃”状态（决定是否画线画框） */
     fun isActive(tr: Track, nowMs: Long): Boolean {
-        val idleFrames = frameIndex - tr.lastMoveFrame
-        return idleFrames * 33L <= profile.holdMs
+        return nowMs - tr.lastMoveAt <= profile.holdMs
     }
 }

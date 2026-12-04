@@ -81,8 +81,9 @@ class FrameCaptureService : Service() {
     private var screenW = 0
     private var screenH = 0
 
-    // 灰度缓冲复用
+    // 缓冲复用，避免每帧分配造成 GC 卡顿
     private var lumBuf = ByteArray(0)
+    private var rowBuf = ByteArray(0)
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -113,16 +114,27 @@ class FrameCaptureService : Service() {
             }
             ACTION_START -> {
                 val code = intent.getIntExtra(EXTRA_RESULT_CODE, -1)
+                @Suppress("DEPRECATION")
                 val data = intent.getParcelableExtra(EXTRA_RESULT_DATA) as? Intent
                 if (code < 0 || data == null) {
+                    DetectionBus.message = "录屏参数丢失，请重新点击开始"
+                    goForeground()
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                // Android 14+ 要求：必须先 startForeground(mediaProjection) 才能 getMediaProjection
                 goForeground()
-                begin(code, data)
+                // 在主线程稍后重建，确保 startForeground 已生效
+                main.post { begin(code, data) }
+            }
+            else -> {
+                // 被系统重建时 intent 可能为 null，直接收尾，不空转
+                DetectionBus.message = "服务被系统回收，请重新开始检测"
+                stopSelf()
+                return START_NOT_STICKY
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun createChannel() {
@@ -181,19 +193,49 @@ class FrameCaptureService : Service() {
         proj.registerCallback(projectionCallback, main)
 
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        wm.defaultDisplay.getRealMetrics(metrics)
-        screenW = metrics.widthPixels
-        screenH = metrics.heightPixels
+        val real = if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.currentWindowMetrics.bounds
+            intArrayOf(b.width(), b.height())
+        } else {
+            val m = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(m)
+            intArrayOf(m.widthPixels, m.heightPixels)
+        }
+        screenW = real[0]
+        screenH = real[1]
+        if (screenW <= 0 || screenH <= 0) {
+            DetectionBus.message = "无法获取屏幕尺寸"
+            stopSelf()
+            return
+        }
         DetectionBus.screenWidth = screenW
         DetectionBus.screenHeight = screenH
 
-        reader = ImageReader.newInstance(TARGET_W, TARGET_H, android.graphics.PixelFormat.RGBA_8888, 3)
+        // 取状态栏高度，决定拉线原点不能钻进状态栏
+        val sbId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val sbH = if (sbId > 0) resources.getDimensionPixelSize(sbId) else 0
+        DetectionBusBridge.statusBarHeight = sbH
+
+        // 按屏幕宽高比计算采集尺寸，避免 320x180 与全面屏比例不一致导致坐标错位
+        val ratio = screenW.toFloat() / screenH.toFloat()
+        var capW = TARGET_H
+        var capH = TARGET_W
+        if (ratio >= 1f) {
+            capH = TARGET_H
+            capW = (capH * ratio).toInt().coerceAtLeast(16)
+        } else {
+            capW = TARGET_H
+            capH = (capW / ratio).toInt().coerceAtLeast(16)
+        }
+        DetectionBus.captureWidth = capW
+        DetectionBus.captureHeight = capH
+
+        reader = ImageReader.newInstance(capW, capH, android.graphics.PixelFormat.RGBA_8888, 3)
 
         val density = resources.displayMetrics.densityDpi
         virtualDisplay = proj.createVirtualDisplay(
-            "framecheck", TARGET_W, TARGET_H, density,
+            "framecheck", capW, capH, density,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader!!.surface, null, worker
         )
@@ -245,15 +287,22 @@ class FrameCaptureService : Service() {
             if (lumBuf.size != n) lumBuf = ByteArray(n)
 
             buffer.rewind()
-            val tmp = ByteArray(rowStride)
+            val capacity = buffer.remaining()
+            if (capacity < rowStride) {
+                return
+            }
+            if (rowBuf.size != rowStride) rowBuf = ByteArray(rowStride)
+            val tmp = rowBuf
+            // 用绝对位置读取，避免 remaining 递减导致后面行读不到（底部变黑）
             for (y in 0 until height) {
-                val len = min(rowStride, buffer.remaining())
-                if (len <= 0) break
-                buffer.get(tmp, 0, len)
+                val base = y * rowStride
+                if (base + rowStride > capacity) break
+                buffer.position(base)
+                buffer.get(tmp, 0, rowStride)
                 val rowBase = y * width
                 for (x in 0 until width) {
                     val off = x * pixelStride
-                    if (off + 2 >= len) break
+                    if (off + 2 >= rowStride) break
                     val r0 = tmp[off].toInt() and 0xFF
                     val g0 = tmp[off + 1].toInt() and 0xFF
                     val b0 = tmp[off + 2].toInt() and 0xFF

@@ -9,7 +9,10 @@ class Track(
     var lastSeenFrame: Int,
     var lastMoveFrame: Int,
     var age: Int,
-    var hitCount: Int
+    var hitCount: Int,
+    /** 真实时间戳（毫秒），用于精确判定静止/遗忘 */
+    var lastSeenAt: Long = 0L,
+    var lastMoveAt: Long = 0L
 ) {
     override fun toString(): String = "Track#$id ${rect.toShortString()}"
 }
@@ -28,7 +31,7 @@ enum class Profile(
     /** 最大同时追踪目标数 */
     val maxTargets: Int
 ) {
-    HIGH("高精度", 14, 0.00035f, 900L, 2600L, 24),
-    BALANCED("均衡", 22, 0.0008f, 500L, 1400L, 16),
-    LOW("省电", 34, 0.0016f, 300L, 900L, 8)
+    HIGH("高精度", 12, 0.00006f, 1200L, 3000L, 32),
+    BALANCED("均衡", 18, 0.00012f, 700L, 1800L, 20),
+    LOW("省电", 28, 0.00025f, 400L, 1000L, 10)
 }

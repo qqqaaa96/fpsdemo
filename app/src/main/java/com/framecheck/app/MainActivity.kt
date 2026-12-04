@@ -89,7 +89,7 @@ private fun AppScreen() {
     var profileIndex by remember { mutableStateOf(1) }
     var sensitivity by remember { mutableStateOf(1.0f) }
     var originX by remember { mutableStateOf(0.5f) }
-    var originY by remember { mutableStateOf(0.055f) }
+    var originY by remember { mutableStateOf(0.08f) }
     var frames by remember { mutableStateOf(0L) }
     var targets by remember { mutableStateOf(0) }
     var cost by remember { mutableStateOf(0L) }
@@ -125,9 +125,19 @@ private fun AppScreen() {
         val data = result.data
         if (result.resultCode == android.app.Activity.RESULT_OK && data != null) {
             FrameCaptureService.lastProfile = Profile.values()[profileIndex]
+            DetectionBus.requestedProfile = Profile.values()[profileIndex]
+            DetectionBus.requestedSensitivity = sensitivity
+            // 先起叠加层，确认它活着，再起录屏，避免两个前台服务抢资源
             OverlayService.show(ctx)
-            FrameCaptureService.start(ctx, result.resultCode, data)
-            running = true
+            message = "正在启动采集…"
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                try {
+                    FrameCaptureService.start(ctx, result.resultCode, data)
+                } catch (t: Throwable) {
+                    message = "启动录屏失败：${t.javaClass.simpleName}"
+                    running = false
+                }
+            }, 350L)
         } else {
             message = "已取消录屏授权"
         }
