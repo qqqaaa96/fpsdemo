@@ -48,27 +48,43 @@ class FrameCaptureService : Service() {
         var lastProfile: Profile? = null
 
         /**
-         * 不用 Intent extra 传递录屏授权，因为 Android 14+ 对嵌套 Parcelable
-         * 做了严格化，Intent 放进 extra 经常会拿回 null。
-         * 改为静态暂存，服务启动后直接取。同进程，安全。
+         * 录屏授权参数的唯一持有者。
+         *
+         * 关键点：
+         * 1. 不用 Intent extra 传递：Android 14+ 对内嵌 Parcelable 严格化，经常拿回 null。
+         * 2. 取用后不清空：onStartCommand 可能被系统重复投递，
+         *    清空会导致第二次调用报“授权失效”。
+         * 3. 用 once-only 标记保证 getMediaProjection 只调一次。
          */
         @Volatile private var pendingResultCode: Int = -1
         @Volatile private var pendingData: Intent? = null
+        @Volatile private var consumed: Boolean = false
 
         fun start(ctx: Context, resultCode: Int, data: Intent) {
             pendingResultCode = resultCode
             pendingData = data
+            consumed = false
             val i = Intent(ctx, FrameCaptureService::class.java).apply {
                 action = ACTION_START
             }
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
 
-        fun takePending(): Pair<Int, Intent?> {
-            val r = pendingResultCode to pendingData
+        /** 只读，不清空。重复调用安全。 */
+        fun peekPending(): Pair<Int, Intent?> = pendingResultCode to pendingData
+
+        /** 原子占位：只有第一次返回 true，后续重复投递都返回 false。 */
+        @Synchronized
+        fun markConsumed(): Boolean {
+            if (consumed) return false
+            consumed = true
+            return true
+        }
+
+        fun clearPending() {
             pendingResultCode = -1
             pendingData = null
-            return r
+            consumed = false
         }
 
         fun stop(ctx: Context) {
@@ -126,33 +142,45 @@ class FrameCaptureService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                // 先进入前台，满足 Android 14+ 对 mediaProjection 类型的强校验
+                // Android 14+ 必须先进入前台，才允许 getMediaProjection
                 goForeground()
 
-                val (code, data) = takePending()
+                // 已经在采集：这是系统重复投递，静默忽略
+                if (isRunning) {
+                    return START_NOT_STICKY
+                }
+
+                val (code, data) = peekPending()
                 if (code < 0 || data == null) {
-                    DetectionBus.message = "录屏授权已失效，请重新点击开始"
-                    DetectionBus.running = false
+                    DetectionBus.message = "未拿到录屏授权，请回到应用重新点开始"
                     stopSelf()
                     return START_NOT_STICKY
                 }
+
+                // 只允许消费一次，防止重复投递重复创建虚拟屏
+                if (!markConsumed()) {
+                    return START_NOT_STICKY
+                }
+
                 main.post {
                     try {
                         begin(code, data)
                     } catch (t: Throwable) {
-                        // 任何异常都不能让主线程崩溃，否则进程重启、参数全丢
-                        DetectionBus.message = "启动采集异常: " + t.javaClass.simpleName + " " + (t.message ?: "")
+                        DetectionBus.message = "启动异常: " + t.javaClass.simpleName + " " + (t.message ?: "")
                         DetectionBus.running = false
                         isRunning = false
-                        cleanup()
-                        stopSelf()
+                        // 允许用户重新点开始
+                        clearPending()
+                        runCatching { cleanup() }
                     }
                 }
             }
             else -> {
-                // 被系统重建时 intent 可能为 null，直接收尾，不空转
-                DetectionBus.message = "服务被系统回收，请重新开始检测"
-                stopSelf()
+                // 系统重建时 intent 为 null。
+                // 正在采集：保持不动；未启动：静默收尾。
+                if (!isRunning) {
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
         }
@@ -213,6 +241,8 @@ class FrameCaptureService : Service() {
         if (proj == null) {
             DetectionBus.message = "录屏启动失败：" + (err ?: "返回空投影")
             DetectionBus.running = false
+            isRunning = false
+            clearPending()
             stopSelf()
             return
         }
@@ -273,6 +303,7 @@ class FrameCaptureService : Service() {
             DetectionBus.message = "创建虚拟屏幕失败，请重试"
             DetectionBus.running = false
             isRunning = false
+            clearPending()
             cleanup()
             stopSelf()
             return
