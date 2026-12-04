@@ -174,8 +174,8 @@ class OverlayService : Service() {
 class OverlayView(ctx: Context) : View(ctx) {
 
     companion object {
-        /** 改成 false 就不显示左上角调试信息 */
-        const val DEBUG_HUD = true
+        /** 左上角调试行，仅排查问题时应打开 */
+        const val DEBUG_HUD = false
     }
 
     private val debugPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
