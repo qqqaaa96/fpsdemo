@@ -50,6 +50,9 @@ class MotionDetector {
 
     private var labelMap: IntArray = IntArray(0)
     private var mask: ByteArray = ByteArray(0)
+    private var dilateBuf: ByteArray = ByteArray(0)
+    /** 膨胀前的原始 mask，用于收缩回真实边界 */
+    private var rawMask: ByteArray = ByteArray(0)
     private var parent: IntArray = IntArray(0)
 
     private val tracks = ArrayList<Track>()
@@ -71,8 +74,9 @@ class MotionDetector {
     fun activeTracks(nowMs: Long): List<Track> {
         val out = ArrayList<Track>(tracks.size)
         for (t in tracks) {
-            // 必须真的移动过至少一次（位移超过阈值），否则只是噪点抖动
-            val everMoved = t.lastMoveFrame > t.age
+            // 新目标给 3 帧宽限，避免刚出现就因为“没检测到位移”而被滤掉；
+            // 过了宽限期就必须真的移动过，否则只是噪点抖动
+            val everMoved = t.lastMoveFrame > t.age || t.hitCount <= 3
             if (t.hitCount >= minHitFrames && everMoved && isActive(t, nowMs)) {
                 // 拷贝快照，避免跨线程读取时 Rect 被下一帧修改
                 out.add(
@@ -125,6 +129,8 @@ class MotionDetector {
             grayB = ByteArray(n)
             grayC = ByteArray(n)
             mask = ByteArray(n)
+            dilateBuf = ByteArray(n)
+            rawMask = ByteArray(n)
             labelMap = IntArray(n)
             parent = IntArray(n + 1)
             head = 0
@@ -149,6 +155,8 @@ class MotionDetector {
         val minArea = max(4, (w * h * profile.minAreaRatio / sensitivity).toInt())
 
         buildMask(thr)
+        // 膨胀半径按画面短边自适应：约 1.2%，至少 2px
+        dilate(max(2, (min(w, h) * 0.012f).toInt()))
         val regions = findRegions()
         updateTracks(regions, nowMs, minArea)
         advance()
@@ -224,6 +232,46 @@ class MotionDetector {
         }
     }
 
+    /**
+     * 形态学膨胀：把同一物体内部散落的运动像素在像素级粘成一片。
+     * 这样“属于同一个物体”由连通性决定，而不是靠矩形距离猜。
+     * @param radius 膨胀半径（半径内只要有一个前景，中心也被置为前景）
+     */
+    private fun dilate(radius: Int) {
+        if (radius <= 0) return
+        // 先把原始 mask 存一份，用于后续计算精确边界
+        System.arraycopy(mask, 0, rawMask, 0, w * h)
+        val src = mask
+        val tmp = dilateBuf
+        val n = w * h
+        java.util.Arrays.fill(tmp, 0, n, 0.toByte())
+
+        // 横向膨胀
+        for (y in 0 until h) {
+            val row = y * w
+            var last = -radius - 1
+            for (x in 0 until w) {
+                if (src[row + x].toInt() != 0) {
+                    val from = max(0, x - radius)
+                    val to = min(w - 1, x + radius)
+                    for (i in from..to) tmp[row + i] = 1
+                    last = x
+                }
+            }
+        }
+        // 纵向膨胀
+        java.util.Arrays.fill(src, 0, n, 0.toByte())
+        for (x in 0 until w) {
+            for (y in 0 until h) {
+                if (tmp[y * w + x].toInt() != 0) {
+                    val from = max(0, y - radius)
+                    val to = min(h - 1, y + radius)
+                    for (i in from..to) src[i * w + x] = 1
+                }
+            }
+        }
+    }
+
     private fun findRegions(): List<Region> {
         val n = w * h
         java.util.Arrays.fill(labelMap, 0)
@@ -263,10 +311,14 @@ class MotionDetector {
         val area = IntArray(count + 1)
         val seen = BooleanArray(count + 1)
 
+        // 边界只用原始（未膨胀）像素，保证框紧贴目标
         for (y in 0 until h) {
             val row = y * w
             for (x in 0 until w) {
-                val lv = labelMap[row + x]
+                val idx = row + x
+                if (rawMask[idx].toInt() == 0) continue
+                // 找到该像素属于膨胀后的哪个连通域
+                val lv = labelMap[idx]
                 if (lv == 0) continue
                 val root = find(lv)
                 if (x < minX[root]) minX[root] = x
@@ -305,22 +357,23 @@ class MotionDetector {
     }
 
     /**
-     * 合并碎块，最终目标是“一个物体一个框”。
+     * 把一个物体内部被打散的小块收成一个整体框，同时保证相邻的两个物体不被误合。
      *
-     * 分两步：
-     * 1. 邻近合并：间隙放大到画面宽度的 4%，把同一物体被打散的器官粘起来。
-     * 2. 包含吞并：小框中心落在某个大框内部，或与大框重叠超过一半，直接并入大框。
-     *    帧差经常把物体内部的纹理单独打成小块，这一步能吃掉绝大部分小框。
+     * 思路：
+     * 1. 紧邻合并：只有间隙真的很小才合并，避免两个相邻物体被粘连。
+     * 2. 内部剔除：小框如果大部分面积落在大框内部，说明它只是大物体内部的纹理，
+     *    直接丢弃，而不是把它并入大框去改变大框尺寸。
+     *    这一步是“整体框、中间无小框”的关键。
      */
     private fun mergeNearby(input: List<Region>): List<Region> {
         if (input.size <= 1) return input
 
-        // 第一步：邻近合并
-        val gap = max(4, (w * 0.04f).toInt())
+        // 第一步：只合并间隙很小的（短边 0.8%），避免误合两个相邻物体
+        val gap = max(2, (min(w, h) * 0.008f).toInt())
         var list = input.toMutableList()
         var merged = true
         var guard = 0
-        while (merged && guard++ < 12) {
+        while (merged && guard++ < 16) {
             merged = false
             outer@ for (i in list.indices) {
                 for (j in i + 1 until list.size) {
@@ -332,7 +385,8 @@ class MotionDetector {
                     val nt = min(a.t, b.t)
                     val nr = max(a.r, b.r)
                     val nb = max(a.b, b.b)
-                    if ((nr - nl).toLong() * (nb - nt) > w.toLong() * h * 0.5f) continue
+                    // 合并后不能超过画面 40%，否则就是整屏当一坨
+                    if ((nr - nl).toLong() * (nb - nt) > w.toLong() * h * 0.4f) continue
                     list[i] = Region(nl, nt, nr, nb, a.area + b.area)
                     list.removeAt(j)
                     merged = true
@@ -341,36 +395,28 @@ class MotionDetector {
             }
         }
 
-        // 第二步：按面积从大到小，小框被大框吞并
+        // 第二步：按面积从大到小，判断小框是否属于大框内部纹理
         list.sortByDescending { it.area }
         val kept = ArrayList<Region>(list.size)
         for (r in list) {
-            var absorbed = false
-            for (k in kept.indices) {
-                val big = kept[k]
-                val cx = (r.l + r.r) / 2
-                val cy = (r.t + r.b) / 2
-                // 中心点落在已有大框内
-                val centerInside = cx >= big.l && cx <= big.r && cy >= big.t && cy <= big.b
-                // 或者显著重叠
+            val rArea = (r.r - r.l).toLong() * (r.b - r.t)
+            var isInner = false
+            for (big in kept) {
+                val bigArea = (big.r - big.l).toLong() * (big.b - big.t)
+                if (bigArea <= 0) continue
+                // 小框相对大框不能太大（否则它是独立物体，不是内部纹理）
+                if (rArea * 2L > bigArea) continue
+                // 重叠面积占小框自身面积的比例
                 val ox = min(big.r, r.r) - max(big.l, r.l)
                 val oy = min(big.b, r.b) - max(big.t, r.t)
-                val overlapBig = if (ox > 0 && oy > 0)
-                    (ox.toLong() * oy).toFloat() / (r.r - r.l).toFloat() / (r.b - r.t).toFloat()
-                else 0f
-                if (centerInside || overlapBig > 0.55f) {
-                    val nl = min(big.l, r.l)
-                    val nt = min(big.t, r.t)
-                    val nr = max(big.r, r.r)
-                    val nb = max(big.b, r.b)
-                    if ((nr - nl).toLong() * (nb - nt) <= w.toLong() * h * 0.55f) {
-                        kept[k] = Region(nl, nt, nr, nb, big.area + r.area)
-                        absorbed = true
-                        break
-                    }
+                if (ox <= 0 || oy <= 0) continue
+                val overlapRatio = (ox.toLong() * oy).toFloat() / rArea.toFloat()
+                if (overlapRatio > 0.75f) {
+                    isInner = true
+                    break
                 }
             }
-            if (!absorbed) kept.add(r)
+            if (!isInner) kept.add(r)
         }
         kept.sortByDescending { it.area }
         return kept
@@ -445,7 +491,17 @@ class MotionDetector {
         for (ri in regions.indices) {
             if (used[ri]) continue
             if (regions[ri].area < minArea) continue
-            if (tracks.size >= p.maxTargets) break
+            // 用 continue 而不是 break，避免达到上限后后面的目标全部丢掉
+            if (tracks.size >= p.maxTargets) continue
+            // 如果新区域与已有 track 高度重叠，说明是同一目标的重复，不再新建
+            var duplicate = false
+            for (tr in tracks) {
+                if (iouRegion(tr.rect, regions[ri]) > 0.5f) {
+                    duplicate = true
+                    break
+                }
+            }
+            if (duplicate) continue
             tracks.add(
                 Track(
                     id = nextId++,
