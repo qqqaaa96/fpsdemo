@@ -51,6 +51,13 @@ object DetectionBus {
     /** NMS 前候选数 */
     @Volatile var visionRawCount: Int = 0
 
+    /**
+     * AI 智能识别开关。
+     * true  = 帧差立即出框 + AI 异步裁决，框“本体”、不框内部细节
+     * false = 纯帧差，所有在动的东西都框
+     */
+    @Volatile var aiSmartMode: Boolean = true
+
     /** 当前需要绘制的形状。整体替换引用，读端无锁 */
     @Volatile var shapes: List<OverlayShape> = emptyList()
 

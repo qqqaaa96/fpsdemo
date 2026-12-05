@@ -109,13 +109,20 @@ class FrameCaptureService : Service() {
 
     private val detector = MotionDetector()
 
-    // ---- AI 视觉检测 ----
+    // ---- AI 视觉检测（异步，不阻塞绘制）----
     private var yolo: com.framecheck.app.vision.YoloDetector? = null
-    private val tracker = com.framecheck.app.vision.TargetTracker()
     private var visionEnabled = true
-    /** 每 N 帧跑一次模型，中间帧靠跟踪补。640 输入较慢，拉到 6 帧一次。 */
-    private val visionInterval = 6
-    private var visionFrameIdx = 0
+
+    /** AI 推理专用线程，不占用采集/绘制线程 */
+    private val aiExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    /** 最近一次 AI 结果（屏幕坐标） */
+    @Volatile private var aiBoxes: List<android.graphics.RectF> = emptyList()
+    /** AI 是否正在推理，避免堆积 */
+    @Volatile private var aiBusy = false
+    /** 上次 AI 推理完成的时间戳 */
+    @Volatile private var lastAiAt = 0L
+    /** AI 最小间隔：太快没必要，反而耗电 */
+    private val AI_MIN_INTERVAL_MS = 120L
     /** 复用 bitmap 缓冲 */
     private var visionBmp: android.graphics.Bitmap? = null
 
@@ -458,8 +465,7 @@ class FrameCaptureService : Service() {
     private fun detectionBusReset() {
         frameSeq = 0
         detector.reset()
-        tracker.reset()
-        visionFrameIdx = 0
+        aiBoxes = emptyList()
         DetectionBus.post(0, 0, 0, emptyList())
     }
 
@@ -550,59 +556,92 @@ class FrameCaptureService : Service() {
             val t0 = System.nanoTime()
             frameSeq++
 
+            // 1) 帧差永远先跑：保证零延迟出框
+            val tracks = detector.process(lumBuf, width, height, now)
+            val motionShapes = DetectionBusBridge.toShapes(tracks, width, height, screenW, screenH)
+
             val model = yolo
+            val aiOn = DetectionBus.aiSmartMode && visionEnabled && model != null && model.ready
+
             val shapes: List<com.framecheck.app.core.OverlayShape>
             var targetCount: Int
 
-            if (visionEnabled && model != null && model.ready) {
-                // 降频推理：每 visionInterval 帧跑一次模型
-                visionFrameIdx++
-                if (visionFrameIdx % visionInterval == 0) {
+            if (!aiOn) {
+                // 智能识别关闭：所有动的都框
+                shapes = motionShapes
+                targetCount = motionShapes.size
+            } else {
+                // 智能识别开启：AI 在后台线程跑，不阻塞绘制
+                val m = model!!
+                if (!aiBusy && (now - lastAiAt >= AI_MIN_INTERVAL_MS)) {
+                    aiBusy = true
+                    lastAiAt = now
                     val bmp = toBitmap(rgbaBuf, width, height)
                     if (bmp != null) {
-                        val dets = runCatching { model.detect(bmp) }.getOrElse { emptyList() }
-                        DetectionBus.visionCostMs = model.lastCostMs
-                        DetectionBus.visionBackend = model.backend
-                        DetectionBus.visionLayout = model.inputLayout
-                        DetectionBus.visionInferError = model.lastInferError
-                        DetectionBus.visionMaxScore = model.lastMaxScore
-                        DetectionBus.visionRawCount = model.lastRawCount
-                        val rects = ArrayList<android.graphics.RectF>(dets.size)
-                        for (d in dets) {
-                            rects.add(
-                                android.graphics.RectF(
-                                    d.left * screenW,
-                                    d.top * screenH,
-                                    d.right * screenW,
-                                    d.bottom * screenH
-                                )
-                            )
+                        aiExecutor.execute {
+                            try {
+                                val dets = runCatching { m.detect(bmp) }.getOrElse { emptyList() }
+                                val rects = ArrayList<android.graphics.RectF>(dets.size)
+                                for (d in dets) {
+                                    rects.add(
+                                        android.graphics.RectF(
+                                            d.left * screenW,
+                                            d.top * screenH,
+                                            d.right * screenW,
+                                            d.bottom * screenH
+                                        )
+                                    )
+                                }
+                                aiBoxes = rects
+                                DetectionBus.visionCostMs = m.lastCostMs
+                                DetectionBus.visionBackend = m.backend
+                                DetectionBus.visionLayout = m.inputLayout
+                                DetectionBus.visionInferError = m.lastInferError
+                                DetectionBus.visionMaxScore = m.lastMaxScore
+                                DetectionBus.visionRawCount = m.lastRawCount
+                            } finally {
+                                aiBusy = false
+                            }
                         }
-                        tracker.update(rects, now, screenW, screenH)
+                    } else {
+                        aiBusy = false
                     }
                 }
 
+                // 用上一轮 AI 结果做裁决：
+                // AI 框保留；帧差框如果完全落在某个 AI 框内就丢弃（它是本体内部的细节）
+                val ai = aiBoxes
                 val list = ArrayList<com.framecheck.app.core.OverlayShape>()
-                for (t in tracker.active()) {
-                    val b = t.box
-                    if (b.width() < 6f || b.height() < 6f) continue
-                    val rect = android.graphics.Rect(
-                        b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt()
-                    )
-                    val anchor = android.graphics.PointF(rect.centerX().toFloat(), rect.top.toFloat())
-                    val from = android.graphics.PointF(screenW * 0.5f, 0f)
-                    list.add(
-                        com.framecheck.app.core.OverlayShape(
-                            t.id, rect, from, anchor, t.hits <= 3
+                var idSeq = 100000
+
+                // 先放 AI 框（本体）
+                if (ai.isNotEmpty()) {
+                    for (b in ai) {
+                        if (b.width() < 8f || b.height() < 8f) continue
+                        val rect = android.graphics.Rect(
+                            b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt()
                         )
-                    )
+                        val anchor = android.graphics.PointF(rect.centerX().toFloat(), rect.top.toFloat())
+                        val from = android.graphics.PointF(screenW * 0.5f, 0f)
+                        list.add(
+                            com.framecheck.app.core.OverlayShape(
+                                idSeq++, rect, from, anchor, false
+                            )
+                        )
+                    }
                 }
+
+                // 再补“不在任何 AI 框内”的帧差框
+                for (s in motionShapes) {
+                    val inside = ai.any { big ->
+                        s.box.centerX() >= big.left && s.box.centerX() <= big.right &&
+                            s.box.centerY() >= big.top && s.box.centerY() <= big.bottom
+                    }
+                    if (!inside) list.add(s)
+                }
+
                 shapes = list
                 targetCount = list.size
-            } else {
-                val tracks = detector.process(lumBuf, width, height, now)
-                shapes = DetectionBusBridge.toShapes(tracks, width, height, screenW, screenH)
-                targetCount = tracks.size
             }
 
             val cost = (System.nanoTime() - t0) / 1_000_000L
@@ -641,6 +680,7 @@ class FrameCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { aiExecutor.shutdownNow() }
         runCatching { yolo?.close() }
         yolo = null
         runCatching { visionBmp?.recycle() }
