@@ -47,7 +47,12 @@ class YoloDetector(
      * 默认 null：不按名字过滤，因为自训练模型的类别名不可预知（如 enemy/player/队友）。
      * 需要只保留某类时再赋值。
      */
-    var keepLabels: Set<String>? = null
+    var keepLabels: Set<String>? = null,
+    /**
+     * 宽松标签模式：为 true 时即使类别名对不上也保留所有检测。
+     * 用于自训练模型——它是为目标专门训的，认出来的就是目标。
+     */
+    var relaxedLabels: Boolean = false
 ) {
 
     private var interpreter: Interpreter? = null

@@ -103,6 +103,8 @@ private fun AppScreen() {
     var visionBackend by remember { mutableStateOf("") }
     var visionLayout by remember { mutableStateOf("") }
     var detectMode by remember { mutableStateOf(DetectionBus.detectMode) }
+    var vision2Ready by remember { mutableStateOf(false) }
+    var vision2Cost by remember { mutableStateOf(0L) }
     var visionInferError by remember { mutableStateOf("") }
     var visionMaxScore by remember { mutableStateOf(0f) }
     var visionRawCount by remember { mutableStateOf(0) }
@@ -133,6 +135,8 @@ private fun AppScreen() {
             visionCost = DetectionBus.visionCostMs
             visionBackend = DetectionBus.visionBackend
             visionLayout = DetectionBus.visionLayout
+            vision2Ready = DetectionBus.vision2Ready
+            vision2Cost = DetectionBus.vision2CostMs
             visionInferError = DetectionBus.visionInferError
             visionMaxScore = DetectionBus.visionMaxScore
             visionRawCount = DetectionBus.visionRawCount
@@ -343,7 +347,10 @@ private fun AppScreen() {
                 StatusDot(visionReady)
                 Text(
                     text = if (visionReady)
-                        "AI 模型已加载 · ${visionBackend} · ${visionLayout} · 推理 ${visionCost}ms"
+                        if (vision2Ready)
+                            "双模型 · ${visionBackend} · 推理 ${visionCost}ms + ${vision2Cost}ms"
+                        else
+                            "AI 模型已加载 · ${visionBackend} · ${visionLayout} · 推理 ${visionCost}ms"
                     else
                         "AI 模型未加载，当前为帧差模式",
                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall,

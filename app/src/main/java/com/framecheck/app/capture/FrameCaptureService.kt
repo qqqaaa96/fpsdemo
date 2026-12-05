@@ -112,20 +112,49 @@ class FrameCaptureService : Service() {
     /** AI 检测结果：屏幕坐标 + 是否人物类 */
     private class AiBox(val r: android.graphics.RectF, val isPerson: Boolean)
 
+    companion object {
+        /**
+         * 判断类别名是否属于“人物/目标”。
+         * 兼容自训练模型常见的命名：person/player/enemy/target/human/character/敌人/人
+         */
+        private val PERSON_KEYS = listOf(
+            "person", "people", "player", "enemy", "target", "human",
+            "character", "body", "head", "人", "敌", "目标", "角色"
+        )
+
+        fun isPersonLabel(label: String): Boolean {
+            val s = label.lowercase()
+            return PERSON_KEYS.any { s.contains(it) }
+        }
+    }
+
     // ---- AI 视觉检测（异步，不阻塞绘制）----
+    /** 主模型（原版 COCO，通用人形识别） */
     private var yolo: com.framecheck.app.vision.YoloDetector? = null
+    /** 副模型（专属训练，可选；未放入 model2 时为空） */
+    private var yolo2: com.framecheck.app.vision.YoloDetector? = null
     private var visionEnabled = true
 
-    /** AI 推理专用线程，不占用采集/绘制线程 */
-    private val aiExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-    /** 最近一次 AI 结果（屏幕坐标 + 是否人物） */
+    /**
+     * AI 推理线程池：固定 2 个线程。
+     * 两个模型可以真正并行跑，总耗时 ≈ max(A,B) 而不是 A+B。
+     */
+    private val aiExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
+    /** 融合专用线程：避免与两个推理任务抢线程池导致死锁 */
+    private val fuseExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    /** 最近一次融合后的 AI 结果（屏幕坐标 + 是否人物） */
     @Volatile private var aiBoxes: List<AiBox> = emptyList()
     /** AI 是否正在推理，避免堆积 */
     @Volatile private var aiBusy = false
     /** 上次 AI 推理完成的时间戳 */
     @Volatile private var lastAiAt = 0L
-    /** AI 最小间隔：太快没必要，反而耗电 */
-    private val AI_MIN_INTERVAL_MS = 120L
+    /**
+     * AI 最小间隔（毫秒）。
+     * 这是“允许发起下一次推理”的最短间隔，不是实际刷新周期——
+     * 实际周期 = max(该值, 单次推理耗时)。
+     * 设为 50 以压低延迟。
+     */
+    private val AI_MIN_INTERVAL_MS = 50L
     /** 复用 bitmap 缓冲 */
     private var visionBmp: android.graphics.Bitmap? = null
 
@@ -257,13 +286,36 @@ class FrameCaptureService : Service() {
                 if (names.none { it == "model.tflite" }) {
                     err = "APK 里没有 model.tflite（assets 列表：" + names.joinToString(",") + "）"
                 } else {
-                    val d = com.framecheck.app.vision.YoloDetector(applicationContext)
+                    val d = com.framecheck.app.vision.YoloDetector(
+                        context = applicationContext,
+                        modelAsset = "model.tflite",
+                        labelAsset = "labels.txt"
+                    )
                     if (d.load()) {
                         yolo = d
                         DetectionBus.visionReady = true
                         DetectionBus.visionError = ""
                     } else {
                         err = d.loadError ?: "load() 返回 false 但无错误信息"
+                    }
+
+                    // 副模型（可选）：存在 model2.tflite 才加载，不存在不影响主流程
+                    if (names.any { it == "model2.tflite" }) {
+                        val hasLabels2 = names.any { it == "labels2.txt" }
+                        val d2 = com.framecheck.app.vision.YoloDetector(
+                            context = applicationContext,
+                            modelAsset = "model2.tflite",
+                            labelAsset = if (hasLabels2) "labels2.txt" else "labels.txt"
+                        )
+                        // 没有专门的 labels2.txt 时，副模型不做类别过滤：
+                        // 它是专属训练的，认出来的就是目标，不必校对名字。
+                        if (!hasLabels2) d2.relaxedLabels = true
+                        if (d2.load()) {
+                            yolo2 = d2
+                            DetectionBus.vision2Ready = true
+                        } else {
+                            DetectionBus.vision2Error = d2.loadError ?: "加载失败"
+                        }
                     }
                 }
             } catch (t: Throwable) {
@@ -577,35 +629,97 @@ class FrameCaptureService : Service() {
             } else {
                 // 智能识别开启：AI 在后台线程跑，不阻塞绘制
                 val m = model!!
+                val m2 = yolo2
                 if (!aiBusy && (now - lastAiAt >= AI_MIN_INTERVAL_MS)) {
                     aiBusy = true
                     lastAiAt = now
                     val bmp = toBitmap(rgbaBuf, width, height)
                     if (bmp != null) {
+                        // 两个模型并行推理，互不等待；各自持一份像素副本，避免共用 Bitmap 冲突
+                        val hasB = m2 != null && m2.ready
+                        val latch = java.util.concurrent.CountDownLatch(if (hasB) 2 else 1)
+                        val groupA = ArrayList<com.framecheck.app.vision.BoxFusion.Item>()
+                        val groupB = ArrayList<com.framecheck.app.vision.BoxFusion.Item>()
+
+                        // 任务 1：主模型
                         aiExecutor.execute {
                             try {
-                                val dets = runCatching { m.detect(bmp) }.getOrElse { emptyList() }
-                                val out = ArrayList<AiBox>(dets.size)
-                                for (d in dets) {
-                                    out.add(
-                                        AiBox(
-                                            android.graphics.RectF(
-                                                d.left * screenW,
-                                                d.top * screenH,
-                                                d.right * screenW,
-                                                d.bottom * screenH
-                                            ),
-                                            d.label.equals("person", ignoreCase = true)
+                                val imgA = bmp.copy(android.graphics.Bitmap.Config.ARGB_8888, false) ?: bmp
+                                val detsA = runCatching { m.detect(imgA) }.getOrElse { emptyList() }
+                                synchronized(groupA) {
+                                    for (d in detsA) {
+                                        groupA.add(
+                                            com.framecheck.app.vision.BoxFusion.Item(
+                                                android.graphics.RectF(
+                                                    d.left * screenW,
+                                                    d.top * screenH,
+                                                    d.right * screenW,
+                                                    d.bottom * screenH
+                                                ),
+                                                d.score,
+                                                isPersonLabel(d.label),
+                                                "A"
+                                            )
                                         )
-                                    )
+                                    }
                                 }
-                                aiBoxes = out
+                                if (imgA !== bmp) runCatching { imgA.recycle() }
                                 DetectionBus.visionCostMs = m.lastCostMs
                                 DetectionBus.visionBackend = m.backend
                                 DetectionBus.visionLayout = m.inputLayout
                                 DetectionBus.visionInferError = m.lastInferError
                                 DetectionBus.visionMaxScore = m.lastMaxScore
                                 DetectionBus.visionRawCount = m.lastRawCount
+                            } finally {
+                                latch.countDown()
+                            }
+                        }
+
+                        // 任务 2：副模型（可选，与主模型同时开跑）
+                        if (hasB) {
+                            aiExecutor.execute {
+                                try {
+                                    val mm = m2!!
+                                    val imgB = bmp.copy(android.graphics.Bitmap.Config.ARGB_8888, false) ?: bmp
+                                    val detsB = runCatching { mm.detect(imgB) }.getOrElse { emptyList() }
+                                    synchronized(groupB) {
+                                        for (d in detsB) {
+                                            groupB.add(
+                                                com.framecheck.app.vision.BoxFusion.Item(
+                                                    android.graphics.RectF(
+                                                        d.left * screenW,
+                                                        d.top * screenH,
+                                                        d.right * screenW,
+                                                        d.bottom * screenH
+                                                    ),
+                                                    d.score,
+                                                    // 副模型是专属训练的，宽松模式下全部视为目标
+                                                    if (mm.relaxedLabels) true else isPersonLabel(d.label),
+                                                    "B"
+                                                )
+                                            )
+                                        }
+                                    }
+                                    if (imgB !== bmp) runCatching { imgB.recycle() }
+                                    DetectionBus.vision2CostMs = mm.lastCostMs
+                                } finally {
+                                    latch.countDown()
+                                }
+                            }
+                        }
+
+                        // 融合任务：独立线程，等两边都完成后统一合并（不占推理线程，避免死锁）
+                        fuseExecutor.execute {
+                            try {
+                                latch.await()
+                                val groups = ArrayList<List<com.framecheck.app.vision.BoxFusion.Item>>()
+                                synchronized(groupA) { groups.add(ArrayList(groupA)) }
+                                synchronized(groupB) { if (groupB.isNotEmpty()) groups.add(ArrayList(groupB)) }
+                                val fused = com.framecheck.app.vision.BoxFusion.fuse(groups)
+                                val out = ArrayList<AiBox>(fused.size)
+                                for (f in fused) out.add(AiBox(f.rect, f.isPerson))
+                                aiBoxes = out
+                            } catch (_: InterruptedException) {
                             } finally {
                                 aiBusy = false
                             }
@@ -694,8 +808,11 @@ class FrameCaptureService : Service() {
 
     override fun onDestroy() {
         runCatching { aiExecutor.shutdownNow() }
+        runCatching { fuseExecutor.shutdownNow() }
         runCatching { yolo?.close() }
         yolo = null
+        runCatching { yolo2?.close() }
+        yolo2 = null
         runCatching { visionBmp?.recycle() }
         visionBmp = null
         runCatching {

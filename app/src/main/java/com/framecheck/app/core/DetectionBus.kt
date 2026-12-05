@@ -40,6 +40,12 @@ object DetectionBus {
     @Volatile var visionCostMs: Long = 0
     /** 模型加载失败的具体原因，用于界面诊断 */
     @Volatile var visionError: String = ""
+
+    /** 副模型（专属训练）是否加载 */
+    @Volatile var vision2Ready: Boolean = false
+    @Volatile var vision2Error: String = ""
+    /** 副模型单次推理耗时 */
+    @Volatile var vision2CostMs: Long = 0
     /** 实际推理后端：GPU / NNAPI / CPU */
     @Volatile var visionBackend: String = ""
     /** 输入布局：NCHW / NHWC */
