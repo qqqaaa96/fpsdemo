@@ -109,14 +109,17 @@ class FrameCaptureService : Service() {
 
     private val detector = MotionDetector()
 
+    /** AI 检测结果：屏幕坐标 + 是否人物类 */
+    private class AiBox(val r: android.graphics.RectF, val isPerson: Boolean)
+
     // ---- AI 视觉检测（异步，不阻塞绘制）----
     private var yolo: com.framecheck.app.vision.YoloDetector? = null
     private var visionEnabled = true
 
     /** AI 推理专用线程，不占用采集/绘制线程 */
     private val aiExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-    /** 最近一次 AI 结果（屏幕坐标） */
-    @Volatile private var aiBoxes: List<android.graphics.RectF> = emptyList()
+    /** 最近一次 AI 结果（屏幕坐标 + 是否人物） */
+    @Volatile private var aiBoxes: List<AiBox> = emptyList()
     /** AI 是否正在推理，避免堆积 */
     @Volatile private var aiBusy = false
     /** 上次 AI 推理完成的时间戳 */
@@ -561,13 +564,14 @@ class FrameCaptureService : Service() {
             val motionShapes = DetectionBusBridge.toShapes(tracks, width, height, screenW, screenH)
 
             val model = yolo
-            val aiOn = DetectionBus.aiSmartMode && visionEnabled && model != null && model.ready
+            val mode = DetectionBus.detectMode
+            val aiOn = mode != 0 && visionEnabled && model != null && model.ready
 
             val shapes: List<com.framecheck.app.core.OverlayShape>
             var targetCount: Int
 
             if (!aiOn) {
-                // 智能识别关闭：所有动的都框
+                // 模式 0：所有动的都框
                 shapes = motionShapes
                 targetCount = motionShapes.size
             } else {
@@ -581,18 +585,21 @@ class FrameCaptureService : Service() {
                         aiExecutor.execute {
                             try {
                                 val dets = runCatching { m.detect(bmp) }.getOrElse { emptyList() }
-                                val rects = ArrayList<android.graphics.RectF>(dets.size)
+                                val out = ArrayList<AiBox>(dets.size)
                                 for (d in dets) {
-                                    rects.add(
-                                        android.graphics.RectF(
-                                            d.left * screenW,
-                                            d.top * screenH,
-                                            d.right * screenW,
-                                            d.bottom * screenH
+                                    out.add(
+                                        AiBox(
+                                            android.graphics.RectF(
+                                                d.left * screenW,
+                                                d.top * screenH,
+                                                d.right * screenW,
+                                                d.bottom * screenH
+                                            ),
+                                            d.label.equals("person", ignoreCase = true)
                                         )
                                     )
                                 }
-                                aiBoxes = rects
+                                aiBoxes = out
                                 DetectionBus.visionCostMs = m.lastCostMs
                                 DetectionBus.visionBackend = m.backend
                                 DetectionBus.visionLayout = m.inputLayout
@@ -608,36 +615,42 @@ class FrameCaptureService : Service() {
                     }
                 }
 
-                // 用上一轮 AI 结果做裁决：
-                // AI 框保留；帧差框如果完全落在某个 AI 框内就丢弃（它是本体内部的细节）
-                val ai = aiBoxes
+                // 根据模式筛选 AI 框：
+                //   1 = 智能整体 → 所有 AI 框都要
+                //   2 = 人物模式 → 只要 isPerson
+                val ai = if (mode == 2) aiBoxes.filter { it.isPerson } else aiBoxes
+
                 val list = ArrayList<com.framecheck.app.core.OverlayShape>()
                 var idSeq = 100000
 
                 // 先放 AI 框（本体）
-                if (ai.isNotEmpty()) {
-                    for (b in ai) {
-                        if (b.width() < 8f || b.height() < 8f) continue
-                        val rect = android.graphics.Rect(
-                            b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt()
+                for (a in ai) {
+                    val b = a.r
+                    if (b.width() < 8f || b.height() < 8f) continue
+                    val rect = android.graphics.Rect(
+                        b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt()
+                    )
+                    val anchor = android.graphics.PointF(rect.centerX().toFloat(), rect.top.toFloat())
+                    val from = android.graphics.PointF(screenW * 0.5f, 0f)
+                    list.add(
+                        com.framecheck.app.core.OverlayShape(
+                            idSeq++, rect, from, anchor, false
                         )
-                        val anchor = android.graphics.PointF(rect.centerX().toFloat(), rect.top.toFloat())
-                        val from = android.graphics.PointF(screenW * 0.5f, 0f)
-                        list.add(
-                            com.framecheck.app.core.OverlayShape(
-                                idSeq++, rect, from, anchor, false
-                            )
-                        )
-                    }
+                    )
                 }
 
-                // 再补“不在任何 AI 框内”的帧差框
-                for (s in motionShapes) {
-                    val inside = ai.any { big ->
-                        s.box.centerX() >= big.left && s.box.centerX() <= big.right &&
-                            s.box.centerY() >= big.top && s.box.centerY() <= big.bottom
+                // 补充策略：
+                //   智能整体模式：帧差框只要不在任何 AI 框内就保留（AI 漏了也算）
+                //   人物模式：严格只框人，帧差框一概不要
+                if (mode == 1) {
+                    for (s in motionShapes) {
+                        val inside = ai.any { big ->
+                            val b = big.r
+                            s.box.centerX() >= b.left && s.box.centerX() <= b.right &&
+                                s.box.centerY() >= b.top && s.box.centerY() <= b.bottom
+                        }
+                        if (!inside) list.add(s)
                     }
-                    if (!inside) list.add(s)
                 }
 
                 shapes = list

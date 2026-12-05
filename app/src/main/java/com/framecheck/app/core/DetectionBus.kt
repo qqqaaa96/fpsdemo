@@ -52,11 +52,12 @@ object DetectionBus {
     @Volatile var visionRawCount: Int = 0
 
     /**
-     * AI 智能识别开关。
-     * true  = 帧差立即出框 + AI 异步裁决，框“本体”、不框内部细节
-     * false = 纯帧差，所有在动的东西都框
+     * 识别模式：
+     * 0 = 全部变化：纯帧差，所有在动的东西都框
+     * 1 = 智能整体：帧差出框 + AI 吞掉内部碎框，框任意整体物体
+     * 2 = 人物模式：只框被识别为人物的目标，其余一律不画
      */
-    @Volatile var aiSmartMode: Boolean = true
+    @Volatile var detectMode: Int = 1
 
     /** 当前需要绘制的形状。整体替换引用，读端无锁 */
     @Volatile var shapes: List<OverlayShape> = emptyList()

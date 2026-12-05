@@ -102,7 +102,7 @@ private fun AppScreen() {
     var visionCost by remember { mutableStateOf(0L) }
     var visionBackend by remember { mutableStateOf("") }
     var visionLayout by remember { mutableStateOf("") }
-    var aiSmart by remember { mutableStateOf(DetectionBus.aiSmartMode) }
+    var detectMode by remember { mutableStateOf(DetectionBus.detectMode) }
     var visionInferError by remember { mutableStateOf("") }
     var visionMaxScore by remember { mutableStateOf(0f) }
     var visionRawCount by remember { mutableStateOf(0) }
@@ -301,57 +301,28 @@ private fun AppScreen() {
 
             VSpace(22)
 
-            // AI 智能识别开关
-            SectionTag("识别模式", trailing = if (aiSmart) "AI 智能" else "全部变化")
+            // 识别模式：三选一
+            SectionTag("识别模式", trailing = when (detectMode) {
+                0 -> "全部变化"
+                2 -> "人物模式"
+                else -> "智能整体"
+            })
             VSpace(10)
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(PaperAlt)
-                    .clickableNoRipple {
-                        aiSmart = !aiSmart
-                        DetectionBus.aiSmartMode = aiSmart
-                    }
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "AI 智能识别",
-                        style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
-                        color = Ink
-                    )
-                    Text(
-                        if (aiSmart) "框整体，不框内部细节" else "所有在动的东西都框",
-                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                        color = InkFaint
-                    )
+            Segmented(
+                options = listOf("全部变化", "智能整体", "人物模式"),
+                selectedIndex = detectMode,
+                onSelect = {
+                    detectMode = it
+                    DetectionBus.detectMode = it
                 }
-                Box(
-                    Modifier
-                        .width(46.dp)
-                        .height(26.dp)
-                        .clip(RoundedCornerShape(13.dp))
-                        .background(if (aiSmart) Ink else HairLine)
-                ) {
-                    Box(
-                        Modifier
-                            .align(if (aiSmart) Alignment.CenterEnd else Alignment.CenterStart)
-                            .padding(horizontal = 3.dp)
-                            .size(20.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Paper)
-                    )
-                }
-            }
-            VSpace(6)
+            )
+            VSpace(8)
             Text(
-                if (aiSmart)
-                    "帧差先出框保证零延迟，AI 在上一轮结果里判定哪些是“整体物体”，把内部碎框吞掉。"
-                else
-                    "纯帧差，延迟最低，但一个物体会被拆成多个小框。",
+                when (detectMode) {
+                    0 -> "纯帧差，延迟最低。所有在动的东西都框，一个物体会被拆成多个小框。"
+                    2 -> "只框 AI 识别为人物（person）的目标，其余一律不画。表情包、图标、场景变化全部忽略。"
+                    else -> "帧差先出框保证零延迟，AI 在后台判定哪些是“整体物体”，把内部碎框吞掉。"
+                },
                 style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                 color = InkFaint
             )
