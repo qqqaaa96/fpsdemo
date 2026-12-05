@@ -42,6 +42,8 @@ object DetectionBus {
     @Volatile var visionError: String = ""
     /** 实际推理后端：GPU / NNAPI / CPU */
     @Volatile var visionBackend: String = ""
+    /** 输入布局：NCHW / NHWC */
+    @Volatile var visionLayout: String = ""
 
     /** 当前需要绘制的形状。整体替换引用，读端无锁 */
     @Volatile var shapes: List<OverlayShape> = emptyList()

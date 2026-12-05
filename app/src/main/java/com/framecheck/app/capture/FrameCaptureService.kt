@@ -563,6 +563,7 @@ class FrameCaptureService : Service() {
                         val dets = runCatching { model.detect(bmp) }.getOrElse { emptyList() }
                         DetectionBus.visionCostMs = model.lastCostMs
                         DetectionBus.visionBackend = model.backend
+                        DetectionBus.visionLayout = model.inputLayout
                         val rects = ArrayList<android.graphics.RectF>(dets.size)
                         for (d in dets) {
                             rects.add(

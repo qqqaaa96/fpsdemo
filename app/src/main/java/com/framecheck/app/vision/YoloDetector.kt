@@ -51,12 +51,21 @@ class YoloDetector(
     /** 实际使用的后端，用于界面展示 */
     var backend: String = ""
         private set
+    /** 输入布局描述，用于界面诊断 */
+    var inputLayout: String = ""
+        private set
     private var labels: List<String> = emptyList()
 
     private var inputW = 640
     private var inputH = 640
     private var isQuantized = false
     private var isSsd = false
+
+    /**
+     * 输入布局：true = NCHW [1,3,H,W]，false = NHWC [1,H,W,3]
+     * 自动从输入张量形状判断，两种模型都能跑。
+     */
+    private var isNchw = false
 
     var ready = false
         private set
@@ -107,12 +116,25 @@ class YoloDetector(
             interpreter = engine
 
             val inShape = engine.getInputTensor(0).shape()
-            if (inShape.size >= 3) {
+            // 自动识别布局：
+            //   NHWC [1,H,W,3] → inShape[1]=H, inShape[2]=W, inShape[3]=3
+            //   NCHW [1,3,H,W] → inShape[1]=3, inShape[2]=H, inShape[3]=W
+            if (inShape.size == 4) {
+                isNchw = inShape[3] == 3 && inShape[1] != 3
+                if (isNchw) {
+                    inputH = inShape[2]
+                    inputW = inShape[3]
+                } else {
+                    inputH = inShape[1]
+                    inputW = inShape[2]
+                }
+            } else if (inShape.size == 3) {
                 inputH = inShape[1]
                 inputW = inShape[2]
             }
             if (inputW <= 0) inputW = 640
             if (inputH <= 0) inputH = 640
+            inputLayout = if (isNchw) "NCHW" else "NHWC"
 
             val dt = engine.getInputTensor(0).dataType()
             backend = if (nnApi != null) "NNAPI" else "CPU"
@@ -224,23 +246,44 @@ class YoloDetector(
         scaled.getPixels(pixels, 0, inputW, 0, 0, inputW, inputH)
         if (scaled !== bitmap) scaled.recycle()
 
+        val count = inputW * inputH
+
+        // 按布局填充：NCHW 先三个通道平面，NHWC 逐像素 RGB 交错
         return if (isQuantized) {
-            val buf = ByteBuffer.allocateDirect(inputW * inputH * 3)
+            val buf = ByteBuffer.allocateDirect(count * 3)
             buf.order(ByteOrder.nativeOrder())
-            for (p in pixels) {
-                buf.put((p shr 16 and 0xFF).toByte())
-                buf.put((p shr 8 and 0xFF).toByte())
-                buf.put((p and 0xFF).toByte())
+            if (isNchw) {
+                for (c in 0..2) {
+                    val shift = 16 - c * 8
+                    for (p in pixels) {
+                        buf.put(((p shr shift) and 0xFF).toByte())
+                    }
+                }
+            } else {
+                for (p in pixels) {
+                    buf.put(((p shr 16) and 0xFF).toByte())
+                    buf.put(((p shr 8) and 0xFF).toByte())
+                    buf.put((p and 0xFF).toByte())
+                }
             }
             buf.rewind()
             buf
         } else {
-            val buf = ByteBuffer.allocateDirect(inputW * inputH * 3 * 4)
+            val buf = ByteBuffer.allocateDirect(count * 3 * 4)
             buf.order(ByteOrder.nativeOrder())
-            for (p in pixels) {
-                buf.putFloat((p shr 16 and 0xFF) / 255f)
-                buf.putFloat((p shr 8 and 0xFF) / 255f)
-                buf.putFloat((p and 0xFF) / 255f)
+            if (isNchw) {
+                for (c in 0..2) {
+                    val shift = 16 - c * 8
+                    for (p in pixels) {
+                        buf.putFloat(((p shr shift) and 0xFF) / 255f)
+                    }
+                }
+            } else {
+                for (p in pixels) {
+                    buf.putFloat(((p shr 16) and 0xFF) / 255f)
+                    buf.putFloat(((p shr 8) and 0xFF) / 255f)
+                    buf.putFloat((p and 0xFF) / 255f)
+                }
             }
             buf.rewind()
             buf
