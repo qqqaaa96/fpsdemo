@@ -238,20 +238,30 @@ class FrameCaptureService : Service() {
         createChannel()
 
         // 模型加载放后台线程，避免主线程 ANR；失败原因长期展示在界面上
+        DetectionBus.visionError = "模型加载中…"
         worker.post {
+            var err: String? = null
             try {
-                val d = com.framecheck.app.vision.YoloDetector(applicationContext)
-                if (d.load()) {
-                    yolo = d
-                    DetectionBus.visionReady = true
-                    DetectionBus.visionError = ""
+                // 先确认资产确实存在，给出明确信息
+                val names = assets.list("")?.toList() ?: emptyList()
+                if (names.none { it == "model.tflite" }) {
+                    err = "APK 里没有 model.tflite（assets 列表：" + names.joinToString(",") + "）"
                 } else {
-                    DetectionBus.visionReady = false
-                    DetectionBus.visionError = d.loadError ?: "未知错误"
+                    val d = com.framecheck.app.vision.YoloDetector(applicationContext)
+                    if (d.load()) {
+                        yolo = d
+                        DetectionBus.visionReady = true
+                        DetectionBus.visionError = ""
+                    } else {
+                        err = d.loadError ?: "load() 返回 false 但无错误信息"
+                    }
                 }
             } catch (t: Throwable) {
+                err = t.javaClass.simpleName + ": " + (t.message ?: "")
+            }
+            if (err != null) {
                 DetectionBus.visionReady = false
-                DetectionBus.visionError = t.javaClass.simpleName + ": " + (t.message ?: "")
+                DetectionBus.visionError = err
             }
         }
 

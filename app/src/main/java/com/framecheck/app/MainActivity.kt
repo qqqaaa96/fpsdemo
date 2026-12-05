@@ -95,6 +95,9 @@ private fun AppScreen() {
     var cost by remember { mutableStateOf(0L) }
     var message by remember { mutableStateOf("") }
     var starting by remember { mutableStateOf(false) }
+    var visionReady by remember { mutableStateOf(false) }
+    var visionError by remember { mutableStateOf("") }
+    var visionCost by remember { mutableStateOf(0L) }
 
     // 回到界面时刷新授权状态
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -116,6 +119,10 @@ private fun AppScreen() {
             cost = DetectionBus.costMs
             message = DetectionBus.message
             running = DetectionBus.running
+            // 这两个必须同步到 state，否则 Compose 感知不到模型加载状态变化
+            visionReady = DetectionBus.visionReady
+            visionError = DetectionBus.visionError
+            visionCost = DetectionBus.visionCostMs
             delay(200)
         }
     }
@@ -292,21 +299,21 @@ private fun AppScreen() {
             }
             VSpace(8)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                StatusDot(DetectionBus.visionReady)
+                StatusDot(visionReady)
                 Text(
-                    text = if (DetectionBus.visionReady)
-                        "AI 模型已加载 · 推理 ${DetectionBus.visionCostMs}ms"
+                    text = if (visionReady)
+                        "AI 模型已加载 · 推理 ${visionCost}ms"
                     else
                         "AI 模型未加载，当前为帧差模式",
                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                    color = if (DetectionBus.visionReady) Signal else InkFaint,
+                    color = if (visionReady) Signal else InkFaint,
                     modifier = Modifier.padding(start = 6.dp)
                 )
             }
-            if (!DetectionBus.visionReady && DetectionBus.visionError.isNotEmpty()) {
+            if (!visionReady && visionError.isNotEmpty()) {
                 VSpace(6)
                 Text(
-                    text = "加载失败原因：${DetectionBus.visionError}",
+                    text = "加载失败原因：${visionError}",
                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                     color = Color(0xFFB23A3A)
                 )
