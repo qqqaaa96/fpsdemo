@@ -65,18 +65,26 @@ class YoloDetector(
             labels = readLabels()
             val model = loadModelFile()
 
-            val opts = Interpreter.Options().apply {
-                numThreads = 4
-                runCatching {
-                    nnApi = NnApiDelegate()
-                    addDelegate(nnApi)
+            // 先试 NNAPI 加速，失败或机型不支持就用纯 CPU
+            var itp: Interpreter? = null
+            runCatching {
+                val accelOpts = Interpreter.Options().apply {
+                    numThreads = 4
+                    val delegate = NnApiDelegate()
+                    nnApi = delegate
+                    addDelegate(delegate)
                 }
+                itp = Interpreter(model, accelOpts)
             }
+            if (itp == null) {
+                runCatching { nnApi?.close() }
+                nnApi = null
+                itp = Interpreter(model, Interpreter.Options().apply { numThreads = 4 })
+            }
+            val engine = itp!!
+            interpreter = engine
 
-            val itp = Interpreter(model, opts)
-            interpreter = itp
-
-            val inShape = itp.getInputTensor(0).shape()
+            val inShape = engine.getInputTensor(0).shape()
             if (inShape.size >= 3) {
                 inputH = inShape[1]
                 inputW = inShape[2]
@@ -84,9 +92,9 @@ class YoloDetector(
             if (inputW <= 0) inputW = 640
             if (inputH <= 0) inputH = 640
 
-            val dt = itp.getInputTensor(0).dataType()
+            val dt = engine.getInputTensor(0).dataType()
             isQuantized = dt == DataType.UINT8 || dt == DataType.INT8
-            isSsd = itp.outputTensorCount >= 2
+            isSsd = engine.outputTensorCount >= 2
 
             ready = true
             true
@@ -215,7 +223,8 @@ class YoloDetector(
             val nh = if (hh > 2f) hh / inputH else hh
 
             val label = labels.getOrElse(bestCls) { "class$bestCls" }
-            if (keepLabels != null && label !in keepLabels) continue
+            val keep = keepLabels
+            if (keep != null && label !in keep) continue
 
             cands.add(
                 Detection(
@@ -256,7 +265,8 @@ class YoloDetector(
             if (bestScore < scoreThreshold || bestCls < 0) continue
 
             val label = labels.getOrElse(bestCls) { "class$bestCls" }
-            if (keepLabels != null && label !in keepLabels) continue
+            val keep = keepLabels
+            if (keep != null && label !in keep) continue
 
             val top = box[0].coerceIn(0f, 1f)
             val left = box[1].coerceIn(0f, 1f)
