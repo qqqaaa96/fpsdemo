@@ -120,11 +120,19 @@ class YoloDetector(
             //   NHWC [1,H,W,3] → inShape[1]=H, inShape[2]=W, inShape[3]=3
             //   NCHW [1,3,H,W] → inShape[1]=3, inShape[2]=H, inShape[3]=W
             if (inShape.size == 4) {
-                isNchw = inShape[3] == 3 && inShape[1] != 3
-                if (isNchw) {
+                // NHWC: [1,H,W,3] → 最后一维是通道数 3
+                // NCHW: [1,3,H,W] → 第二维是通道数 3
+                if (inShape[3] == 3) {
+                    isNchw = false
+                    inputH = inShape[1]
+                    inputW = inShape[2]
+                } else if (inShape[1] == 3) {
+                    isNchw = true
                     inputH = inShape[2]
                     inputW = inShape[3]
                 } else {
+                    // 都不是 3，退而求其次按 NHWC 处理
+                    isNchw = false
                     inputH = inShape[1]
                     inputW = inShape[2]
                 }
@@ -190,6 +198,18 @@ class YoloDetector(
     var lastCostMs: Long = 0
         private set
 
+    /** 最近一次推理错误，用于界面诊断 */
+    var lastInferError: String = ""
+        private set
+
+    /** 最近一次 NMS 前的候选数，用于判断输出是否有效 */
+    var lastRawCount: Int = 0
+        private set
+
+    /** 本帧所有锚点中的最高置信度，用于判断模型是否真的在推理 */
+    var lastMaxScore: Float = 0f
+        private set
+
     fun detect(bitmap: Bitmap): List<Detection> {
         val itp = interpreter ?: return emptyList()
         if (!ready) return emptyList()
@@ -200,9 +220,12 @@ class YoloDetector(
 
         val result = runCatching { itp.runForMultipleInputsOutputs(arrayOf(input), outputs) }
         if (result.isFailure) {
-            lastCostMs = (System.nanoTime() - t0) / 1_000_000L
+            val e = result.exceptionOrNull()
+            lastInferError = (e?.javaClass?.simpleName ?: "Error") + ": " + (e?.message ?: "")
+            lastCostMs = 0
             return emptyList()
         }
+        lastInferError = ""
 
         val dets = if (isSsd) parseSsd(outputs) else parseYolo(outputs)
         lastCostMs = (System.nanoTime() - t0) / 1_000_000L
@@ -328,6 +351,7 @@ class YoloDetector(
         val ch = channelsArr
 
         val cands = ArrayList<Detection>()
+        var maxScoreSeen = 0f
         for (a in 0 until anchors) {
             var bestScore = 0f
             var bestCls = -1
@@ -338,6 +362,7 @@ class YoloDetector(
                     bestCls = c
                 }
             }
+            if (bestScore > maxScoreSeen) maxScoreSeen = bestScore
             if (bestScore < scoreThreshold || bestCls < 0) continue
 
             val cx = ch[0][a]
@@ -364,6 +389,8 @@ class YoloDetector(
                 )
             )
         }
+        lastRawCount = anchors
+        lastMaxScore = maxScoreSeen
         return nms(cands)
     }
 

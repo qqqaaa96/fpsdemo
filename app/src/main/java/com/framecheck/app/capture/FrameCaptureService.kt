@@ -564,6 +564,9 @@ class FrameCaptureService : Service() {
                         DetectionBus.visionCostMs = model.lastCostMs
                         DetectionBus.visionBackend = model.backend
                         DetectionBus.visionLayout = model.inputLayout
+                        DetectionBus.visionInferError = model.lastInferError
+                        DetectionBus.visionMaxScore = model.lastMaxScore
+                        DetectionBus.visionRawCount = model.lastRawCount
                         val rects = ArrayList<android.graphics.RectF>(dets.size)
                         for (d in dets) {
                             rects.add(

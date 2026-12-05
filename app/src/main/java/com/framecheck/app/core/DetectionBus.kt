@@ -44,6 +44,12 @@ object DetectionBus {
     @Volatile var visionBackend: String = ""
     /** 输入布局：NCHW / NHWC */
     @Volatile var visionLayout: String = ""
+    /** 推理异常信息 */
+    @Volatile var visionInferError: String = ""
+    /** 本帧最高置信度 */
+    @Volatile var visionMaxScore: Float = 0f
+    /** NMS 前候选数 */
+    @Volatile var visionRawCount: Int = 0
 
     /** 当前需要绘制的形状。整体替换引用，读端无锁 */
     @Volatile var shapes: List<OverlayShape> = emptyList()

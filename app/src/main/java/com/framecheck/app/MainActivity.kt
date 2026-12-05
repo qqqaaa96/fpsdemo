@@ -100,6 +100,9 @@ private fun AppScreen() {
     var visionCost by remember { mutableStateOf(0L) }
     var visionBackend by remember { mutableStateOf("") }
     var visionLayout by remember { mutableStateOf("") }
+    var visionInferError by remember { mutableStateOf("") }
+    var visionMaxScore by remember { mutableStateOf(0f) }
+    var visionRawCount by remember { mutableStateOf(0) }
 
     // 回到界面时刷新授权状态
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -127,6 +130,9 @@ private fun AppScreen() {
             visionCost = DetectionBus.visionCostMs
             visionBackend = DetectionBus.visionBackend
             visionLayout = DetectionBus.visionLayout
+            visionInferError = DetectionBus.visionInferError
+            visionMaxScore = DetectionBus.visionMaxScore
+            visionRawCount = DetectionBus.visionRawCount
             delay(200)
         }
     }
@@ -312,6 +318,15 @@ private fun AppScreen() {
                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                     color = if (visionReady) Signal else InkFaint,
                     modifier = Modifier.padding(start = 6.dp)
+                )
+            }
+            if (visionReady) {
+                VSpace(4)
+                Text(
+                    text = "候选 ${visionRawCount} · 最高分 ${String.format("%.3f", visionMaxScore)}" +
+                        if (visionInferError.isNotEmpty()) " · 推理错误: ${visionInferError}" else "",
+                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                    color = if (visionInferError.isNotEmpty()) Color(0xFFB23A3A) else InkFaint
                 )
             }
             if (!visionReady && visionError.isNotEmpty()) {
