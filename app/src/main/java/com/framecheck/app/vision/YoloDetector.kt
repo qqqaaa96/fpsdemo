@@ -42,8 +42,12 @@ class YoloDetector(
     private val labelAsset: String = "labels.txt",
     var scoreThreshold: Float = 0.35f,
     var iouThreshold: Float = 0.45f,
-    /** 只保留这些类别，null 表示全部 */
-    var keepLabels: Set<String>? = setOf("person")
+    /**
+     * 只保留这些类别，null 表示全部保留。
+     * 默认 null：不按名字过滤，因为自训练模型的类别名不可预知（如 enemy/player/队友）。
+     * 需要只保留某类时再赋值。
+     */
+    var keepLabels: Set<String>? = null
 ) {
 
     private var interpreter: Interpreter? = null
