@@ -268,15 +268,44 @@ class YoloDetector(
         return map
     }
 
+    /** letterbox 参数：缩放比 + 左侧/顶部填充量，后处理要用它反算坐标 */
+    private var lbScale = 1f
+    private var lbPadX = 0f
+    private var lbPadY = 0f
+    private var srcW = 0
+    private var srcH = 0
+
     private fun preprocess(bitmap: Bitmap): ByteBuffer {
-        val scaled = if (bitmap.width == inputW && bitmap.height == inputH) {
-            bitmap
-        } else {
-            Bitmap.createScaledBitmap(bitmap, inputW, inputH, true)
-        }
+        srcW = bitmap.width
+        srcH = bitmap.height
+
+        // letterbox：等比缩放 + 灰色(114)填充，与训练/参考脚本一致。
+        // 直接拉伸会导致比例失真、框位置整体偏移。
+        val s = minOf(inputW.toFloat() / srcW, inputH.toFloat() / srcH)
+        val nw = (srcW * s).toInt().coerceAtLeast(1)
+        val nh = (srcH * s).toInt().coerceAtLeast(1)
+        lbScale = s
+        lbPadX = (inputW - nw) / 2f
+        lbPadY = (inputH - nh) / 2f
+
         val pixels = IntArray(inputW * inputH)
-        scaled.getPixels(pixels, 0, inputW, 0, 0, inputW, inputH)
+        // 填充背景色 114,114,114（不透明）
+        val bg = (0xFF shl 24) or (114 shl 16) or (114 shl 8) or 114
+        java.util.Arrays.fill(pixels, bg)
+
+        val scaled = Bitmap.createScaledBitmap(bitmap, nw, nh, true)
+        val tmp = IntArray(nw * nh)
+        scaled.getPixels(tmp, 0, nw, 0, 0, nw, nh)
         if (scaled !== bitmap) scaled.recycle()
+
+        // 把缩放后的图贴到中心
+        val ox = lbPadX.toInt()
+        val oy = lbPadY.toInt()
+        for (y in 0 until nh) {
+            val dstRow = (oy + y) * inputW + ox
+            val srcRow = y * nw
+            System.arraycopy(tmp, srcRow, pixels, dstRow, nw)
+        }
 
         val count = inputW * inputH
 
@@ -379,10 +408,20 @@ class YoloDetector(
             val ww = ch[2][a]
             val hh = ch[3][a]
 
-            val nx = if (cx > 2f) cx / inputW else cx
-            val ny = if (cy > 2f) cy / inputH else cy
-            val nw = if (ww > 2f) ww / inputW else ww
-            val nh = if (hh > 2f) hh / inputH else hh
+            // 模型输出可能是“归一化 0~1”或“乘过 640 的像素值”两种，统一转换
+            val px = if (cx > 2f) cx else cx * inputW
+            val py = if (cy > 2f) cy else cy * inputH
+            val pw = if (ww > 2f) ww else ww * inputW
+            val ph = if (hh > 2f) hh else hh * inputH
+
+            // 去掉 letterbox 填充、除回缩放比，得到原图坐标
+            val x1 = (px - pw / 2f - lbPadX) / lbScale
+            val y1 = (py - ph / 2f - lbPadY) / lbScale
+            val x2 = (px + pw / 2f - lbPadX) / lbScale
+            val y2 = (py + ph / 2f - lbPadY) / lbScale
+
+            val sw = if (srcW > 0) srcW.toFloat() else 1f
+            val sh = if (srcH > 0) srcH.toFloat() else 1f
 
             val label = labels.getOrElse(bestCls) { "class$bestCls" }
             val keep = keepLabels
@@ -390,17 +429,64 @@ class YoloDetector(
 
             cands.add(
                 Detection(
-                    (nx - nw / 2f).coerceIn(0f, 1f),
-                    (ny - nh / 2f).coerceIn(0f, 1f),
-                    (nx + nw / 2f).coerceIn(0f, 1f),
-                    (ny + nh / 2f).coerceIn(0f, 1f),
+                    (x1 / sw).coerceIn(0f, 1f),
+                    (y1 / sh).coerceIn(0f, 1f),
+                    (x2 / sw).coerceIn(0f, 1f),
+                    (y2 / sh).coerceIn(0f, 1f),
                     bestScore, bestCls, label
                 )
             )
         }
         lastRawCount = anchors
         lastMaxScore = maxScoreSeen
-        return nms(cands)
+        val afterNms = nms(cands)
+        return applyGameRules(afterNms)
+    }
+
+    /**
+     * 游戏场景专用后处理（对齐参考脚本）：
+     * 1. 丢弃面积 > 38% 画面的场景级垃圾框
+     * 2. 宽屏对局画面：底部 15% 区域里、框高 < 45% 画面的框丢弃（那是自己的手和枪）
+     * 3. 方形/竖屏（英雄卡）：多框合并成一个整体框
+     */
+    private fun applyGameRules(input: List<Detection>): List<Detection> {
+        if (input.isEmpty()) return input
+        val sw = if (srcW > 0) srcW.toFloat() else return input
+        val sh = if (srcH > 0) srcH.toFloat() else return input
+        val imgArea = sw * sh
+
+        // 方形/竖屏：当作英雄卡，合并成一个整体
+        if (sw / sh < 1.6f) {
+            var l = 1f; var t = 1f; var r = 0f; var b = 0f
+            var best = 0f; var cls = 0; var label = ""
+            for (d in input) {
+                if (d.left < l) l = d.left
+                if (d.top < t) t = d.top
+                if (d.right > r) r = d.right
+                if (d.bottom > b) b = d.bottom
+                if (d.score > best) { best = d.score; cls = d.classId; label = d.label }
+            }
+            val unionArea = (r - l) * sw * (b - t) * sh
+            return if (input.size >= 2 && unionArea / imgArea > 0.45f) {
+                listOf(Detection(l, t, r, b, best, cls, label))
+            } else {
+                input.filter { (it.right - it.left) * sw * (it.bottom - it.top) * sh < 0.38f * imgArea }
+            }
+        }
+
+        // 宽屏对局画面
+        val out = ArrayList<Detection>(input.size)
+        for (d in input) {
+            val w = (d.right - d.left) * sw
+            val h = (d.bottom - d.top) * sh
+            val area = w * h
+            if (area > 0.38f * imgArea) continue          // 场景级大框
+            val cy = (d.top + d.bottom) / 2f
+            val hh = d.bottom - d.top
+            if (cy > 0.85f && hh < 0.45f) continue        // 底部手/枪区
+            out.add(d)
+        }
+        return out
     }
 
     private fun parseSsd(outputs: Map<Int, Any>): List<Detection> {
