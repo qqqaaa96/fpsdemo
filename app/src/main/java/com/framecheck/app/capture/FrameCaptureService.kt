@@ -237,18 +237,22 @@ class FrameCaptureService : Service() {
         worker = Handler(workerThread.looper)
         createChannel()
 
-        // 加载视觉模型；没有模型文件时自动退回纯帧差模式
-        runCatching {
-            val d = com.framecheck.app.vision.YoloDetector(applicationContext)
-            if (d.load()) {
-                yolo = d
-                DetectionBus.visionReady = true
-            } else {
+        // 模型加载放后台线程，避免主线程 ANR；失败原因长期展示在界面上
+        worker.post {
+            try {
+                val d = com.framecheck.app.vision.YoloDetector(applicationContext)
+                if (d.load()) {
+                    yolo = d
+                    DetectionBus.visionReady = true
+                    DetectionBus.visionError = ""
+                } else {
+                    DetectionBus.visionReady = false
+                    DetectionBus.visionError = d.loadError ?: "未知错误"
+                }
+            } catch (t: Throwable) {
                 DetectionBus.visionReady = false
-                DetectionBus.message = "模型未加载: " + (d.loadError ?: "未知")
+                DetectionBus.visionError = t.javaClass.simpleName + ": " + (t.message ?: "")
             }
-        }.onFailure {
-            DetectionBus.visionReady = false
         }
 
         // 注册显示变化监听，用于横竖屏切换时重建虚拟屏

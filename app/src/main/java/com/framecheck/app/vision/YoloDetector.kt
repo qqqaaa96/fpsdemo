@@ -111,11 +111,34 @@ class YoloDetector(
         }
     }.getOrElse { emptyList() }
 
+    /**
+     * 加载模型文件。
+     *
+     * 优先用 openFd + mmap（零拷贝，最省内存）。
+     * 如果 asset 被压缩，openFd 会抛异常，此时回退到流式读取，
+     * 保证即使打包配置漏了 noCompress 也能正常加载。
+     */
     private fun loadModelFile(): MappedByteBuffer {
-        val fd = context.assets.openFd(modelAsset)
-        FileInputStream(fd.fileDescriptor).use { stream ->
-            return stream.channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+        // 方案一：直接映射
+        runCatching {
+            val fd = context.assets.openFd(modelAsset)
+            FileInputStream(fd.fileDescriptor).use { stream ->
+                return stream.channel.map(
+                    FileChannel.MapMode.READ_ONLY,
+                    fd.startOffset,
+                    fd.declaredLength
+                )
+            }
         }
+
+        // 方案二：流式读入内存再映射
+        val bytes = context.assets.open(modelAsset).use { it.readBytes() }
+        if (bytes.isEmpty()) throw IllegalStateException("模型文件为空") 
+        val tmp = java.io.File(context.cacheDir, "__model_tmp.tflite")
+        if (tmp.exists()) tmp.delete()
+        tmp.writeBytes(bytes)
+        val raf = java.io.RandomAccessFile(tmp, "r")
+        return raf.channel.map(FileChannel.MapMode.READ_ONLY, 0, raf.length())
     }
 
     /** 最近一次推理耗时（毫秒），供界面展示 */
@@ -141,7 +164,17 @@ class YoloDetector(
         return dets
     }
 
+    /** 输出缓冲复用，避免每帧重新分配几 MB 造成频繁 GC */
+    private var outputCache: HashMap<Int, Any>? = null
+    private var outputCacheKey: String = ""
+
     private fun allocateOutputs(itp: Interpreter): MutableMap<Int, Any> {
+        val key = (0 until itp.outputTensorCount).joinToString("/") { i ->
+            itp.getOutputTensor(i).shape().joinToString("x")
+        }
+        val cached = outputCache
+        if (cached != null && key == outputCacheKey) return cached
+
         val map = HashMap<Int, Any>()
         for (i in 0 until itp.outputTensorCount) {
             val shape = itp.getOutputTensor(i).shape()
@@ -153,6 +186,8 @@ class YoloDetector(
                 Array(shape[0]) { Array(shape[1]) { ByteArray(shape.getOrElse(2) { 1 }) } }
             }
         }
+        outputCache = map
+        outputCacheKey = key
         return map
     }
 
@@ -193,11 +228,38 @@ class YoloDetector(
         @Suppress("UNCHECKED_CAST")
         val raw = outputs[0] as? Array<Array<FloatArray>> ?: return emptyList()
         if (raw.isEmpty()) return emptyList()
-        val ch = raw[0]
-        if (ch.size < 5) return emptyList()
-        val anchors = ch[0].size
-        val nc = ch.size - 4
-        if (nc <= 0) return emptyList()
+        val first = raw[0]
+        if (first.isEmpty()) return emptyList()
+
+        // 自动判断输出布局：
+        //  [1,84,8400] → first.size=84（通道）, first[0].size=8400（锚点）
+        //  [1,8400,84] → first.size=8400, first[0].size=84
+        val isTransposed = first.size > first[0].size
+        val channelsArr: Array<FloatArray>
+        val anchors: Int
+        val nc: Int
+        if (isTransposed) {
+            // 通道数据需要转置成 ch[c][a] 形式
+            val rows = first.size          // 8400
+            val cols = first[0].size       // 84
+            nc = cols - 4
+            if (nc <= 0) return emptyList()
+            anchors = rows
+            val rebuilt = Array(cols) { FloatArray(rows) }
+            for (r in 0 until rows) {
+                val row = first[r]
+                for (c in 0 until cols) {
+                    rebuilt[c][r] = row[c]
+                }
+            }
+            channelsArr = rebuilt
+        } else {
+            channelsArr = first
+            nc = first.size - 4
+            if (nc <= 0) return emptyList()
+            anchors = first[0].size
+        }
+        val ch = channelsArr
 
         val cands = ArrayList<Detection>()
         for (a in 0 until anchors) {
@@ -317,6 +379,8 @@ class YoloDetector(
         interpreter = null
         runCatching { nnApi?.close() }
         nnApi = null
+        outputCache = null
+        outputCacheKey = ""
         ready = false
     }
 }

@@ -48,6 +48,11 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    // 关键：.tflite 必须不被压缩，否则 assets.openFd() 会报 “probably compressed”
+    androidResources {
+        noCompress += listOf("tflite", "lite", "bin") // 关键：tflite 不被压缩
+    }
 }
 
 dependencies {

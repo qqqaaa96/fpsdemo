@@ -303,6 +303,14 @@ private fun AppScreen() {
                     modifier = Modifier.padding(start = 6.dp)
                 )
             }
+            if (!DetectionBus.visionReady && DetectionBus.visionError.isNotEmpty()) {
+                VSpace(6)
+                Text(
+                    text = "加载失败原因：${DetectionBus.visionError}",
+                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFB23A3A)
+                )
+            }
 
             VSpace(26)
 
