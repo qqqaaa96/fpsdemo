@@ -48,11 +48,7 @@ class YoloDetector(
 
     private var interpreter: Interpreter? = null
     private var nnApi: NnApiDelegate? = null
-    private var gpuDelegateRef: org.tensorflow.lite.gpu.GpuDelegate? = null
-
     /** 实际使用的后端，用于界面展示 */
-    var usingGpu = false
-        private set
     var backend: String = ""
         private set
     private var labels: List<String> = emptyList()
@@ -77,24 +73,11 @@ class YoloDetector(
             var itp: Interpreter? = null
             val errors = StringBuilder()
 
-            // 1) GPU delegate（float16 模型必需）
-            if (itp == null) {
-                runCatching {
-                    val gpu = org.tensorflow.lite.gpu.GpuDelegate()
-                    gpuDelegateRef = gpu
-                    val gpuOpts = Interpreter.Options().apply {
-                        addDelegate(gpu)
-                    }
-                    itp = Interpreter(model, gpuOpts)
-                    usingGpu = true
-                }.onFailure {
-                    errors.append("GPU: ").append(it.message ?: it.javaClass.simpleName).append(" | ")
-                    runCatching { gpuDelegateRef?.close() }
-                    gpuDelegateRef = null
-                }
-            }
+            // 说明：float16 模型在 Android CPU/NNAPI 上无法运行（conv 内核只支持 fp32/int8）。
+            // 因此这里不再尝试 GPU，直接走 NNAPI / CPU，配合 int8 或 float32 模型使用。
+            // 如果你的模型是 float16，请换成 yolov8n_full_integer_quant.tflite。
 
-            // 2) NNAPI
+            // 1) NNAPI
             if (itp == null) {
                 runCatching {
                     val nnOpts = Interpreter.Options().apply {
@@ -111,7 +94,7 @@ class YoloDetector(
                 }
             }
 
-            // 3) 纯 CPU（仅 float32 / int8 模型能跑）
+            // 2) 纯 CPU（仅 float32 / int8 模型能跑）
             if (itp == null) {
                 runCatching {
                     itp = Interpreter(model, Interpreter.Options().apply { numThreads = 4 })
@@ -119,7 +102,7 @@ class YoloDetector(
             }
 
             val engine = itp ?: throw IllegalStateException(
-                "所有后端均失败。当前模型很可能是 float16，需要 GPU 支持。\n" + errors.toString()
+                "模型无法运行。如果模型是 float16，请换成 int8 版（yolov8n_full_integer_quant.tflite）。\n" + errors.toString()
             )
             interpreter = engine
 
@@ -132,7 +115,7 @@ class YoloDetector(
             if (inputH <= 0) inputH = 640
 
             val dt = engine.getInputTensor(0).dataType()
-            backend = if (usingGpu) "GPU" else if (nnApi != null) "NNAPI" else "CPU"
+            backend = if (nnApi != null) "NNAPI" else "CPU"
             isQuantized = dt == DataType.UINT8 || dt == DataType.INT8
             isSsd = engine.outputTensorCount >= 2
 
@@ -419,9 +402,7 @@ class YoloDetector(
         interpreter = null
         runCatching { nnApi?.close() }
         nnApi = null
-        runCatching { gpuDelegateRef?.close() }
-        gpuDelegateRef = null
-        usingGpu = false
+
         outputCache = null
         outputCacheKey = ""
         ready = false

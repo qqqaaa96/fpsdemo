@@ -69,9 +69,7 @@ dependencies {
 
     // TensorFlow Lite：本地目标检测推理
     implementation("org.tensorflow:tensorflow-lite:2.16.1")
-    // GPU delegate：float16 模型必须靠它才能在手机上运行（CPU 内核不支持 fp16 卷积）
-    implementation("org.tensorflow:tensorflow-lite-gpu:2.16.1")
-    // 显式引入 API，否则 GPU delegate 的父类型在编译期不可见
+    // int8 / float32 模型走 CPU 即可，无需 GPU delegate，包体更小、兼容性更好
     implementation("org.tensorflow:tensorflow-lite-api:2.16.1")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
