@@ -48,6 +48,20 @@ class FrameCaptureService : Service() {
         var lastProfile: Profile? = null
 
         /**
+         * 判断类别名是否属于“人物/目标”。
+         * 兼容自训练模型的常见命名：person/player/enemy/target/human/character/敌人/人
+         */
+        private val PERSON_KEYS = listOf(
+            "person", "people", "player", "enemy", "target", "human",
+            "character", "body", "head", "人", "敌", "目标", "角色"
+        )
+
+        fun isPersonLabel(label: String): Boolean {
+            val s = label.lowercase()
+            return PERSON_KEYS.any { s.contains(it) }
+        }
+
+        /**
          * 录屏授权参数的唯一持有者。
          *
          * 关键点：
@@ -111,22 +125,6 @@ class FrameCaptureService : Service() {
 
     /** AI 检测结果：屏幕坐标 + 是否人物类 */
     private class AiBox(val r: android.graphics.RectF, val isPerson: Boolean)
-
-    companion object {
-        /**
-         * 判断类别名是否属于“人物/目标”。
-         * 兼容自训练模型常见的命名：person/player/enemy/target/human/character/敌人/人
-         */
-        private val PERSON_KEYS = listOf(
-            "person", "people", "player", "enemy", "target", "human",
-            "character", "body", "head", "人", "敌", "目标", "角色"
-        )
-
-        fun isPersonLabel(label: String): Boolean {
-            val s = label.lowercase()
-            return PERSON_KEYS.any { s.contains(it) }
-        }
-    }
 
     // ---- AI 视觉检测（异步，不阻塞绘制）----
     /** 主模型（原版 COCO，通用人形识别） */
