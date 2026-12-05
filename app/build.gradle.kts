@@ -67,8 +67,10 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
 
-    // TensorFlow Lite：本地目标检测推理（只用核心库，不引入 support/gpu，避免包体膨胀和 namespace 冲突）
+    // TensorFlow Lite：本地目标检测推理
     implementation("org.tensorflow:tensorflow-lite:2.16.1")
+    // GPU delegate：float16 模型必须靠它才能在手机上运行（CPU 内核不支持 fp16 卷积）
+    implementation("org.tensorflow:tensorflow-lite-gpu:2.16.1")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")

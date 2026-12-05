@@ -98,6 +98,7 @@ private fun AppScreen() {
     var visionReady by remember { mutableStateOf(false) }
     var visionError by remember { mutableStateOf("") }
     var visionCost by remember { mutableStateOf(0L) }
+    var visionBackend by remember { mutableStateOf("") }
 
     // 回到界面时刷新授权状态
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -123,6 +124,7 @@ private fun AppScreen() {
             visionReady = DetectionBus.visionReady
             visionError = DetectionBus.visionError
             visionCost = DetectionBus.visionCostMs
+            visionBackend = DetectionBus.visionBackend
             delay(200)
         }
     }
@@ -302,7 +304,7 @@ private fun AppScreen() {
                 StatusDot(visionReady)
                 Text(
                     text = if (visionReady)
-                        "AI 模型已加载 · 推理 ${visionCost}ms"
+                        "AI 模型已加载 · ${visionBackend} · 推理 ${visionCost}ms"
                     else
                         "AI 模型未加载，当前为帧差模式",
                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall,

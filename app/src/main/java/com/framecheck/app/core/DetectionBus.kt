@@ -40,6 +40,8 @@ object DetectionBus {
     @Volatile var visionCostMs: Long = 0
     /** 模型加载失败的具体原因，用于界面诊断 */
     @Volatile var visionError: String = ""
+    /** 实际推理后端：GPU / NNAPI / CPU */
+    @Volatile var visionBackend: String = ""
 
     /** 当前需要绘制的形状。整体替换引用，读端无锁 */
     @Volatile var shapes: List<OverlayShape> = emptyList()

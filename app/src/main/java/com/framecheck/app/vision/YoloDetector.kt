@@ -48,6 +48,13 @@ class YoloDetector(
 
     private var interpreter: Interpreter? = null
     private var nnApi: NnApiDelegate? = null
+    private var gpuDelegateRef: org.tensorflow.lite.gpu.GpuDelegate? = null
+
+    /** 实际使用的后端，用于界面展示 */
+    var usingGpu = false
+        private set
+    var backend: String = ""
+        private set
     private var labels: List<String> = emptyList()
 
     private var inputW = 640
@@ -65,23 +72,56 @@ class YoloDetector(
             labels = readLabels()
             val model = loadModelFile()
 
-            // 先试 NNAPI 加速，失败或机型不支持就用纯 CPU
+            // 依次尝试：GPU → NNAPI → CPU
+            // float16 模型必须靠 GPU delegate，CPU 内置内核不支持 fp16 卷积
             var itp: Interpreter? = null
-            runCatching {
-                val accelOpts = Interpreter.Options().apply {
-                    numThreads = 4
-                    val delegate = NnApiDelegate()
-                    nnApi = delegate
-                    addDelegate(delegate)
-                }
-                itp = Interpreter(model, accelOpts)
-            }
+            val errors = StringBuilder()
+
+            // 1) GPU delegate
             if (itp == null) {
-                runCatching { nnApi?.close() }
-                nnApi = null
-                itp = Interpreter(model, Interpreter.Options().apply { numThreads = 4 })
+                runCatching {
+                    val gpuOpts = Interpreter.Options().apply { numThreads = 4 }
+                    val gpuDelegate = org.tensorflow.lite.gpu.CompatibilityList()
+                    if (gpuDelegate.isDelegateSupportedOnThisDevice) {
+                        val delegateOptions = gpuDelegate.bestOptionsForThisDevice
+                        val gpu = org.tensorflow.lite.gpu.GpuDelegate(delegateOptions)
+                        gpuDelegateRef = gpu
+                        addDelegate(gpu)
+                    } else {
+                        throw IllegalStateException("本机不支持 GPU delegate")
+                    }
+                    itp = Interpreter(model, gpuOpts)
+                    usingGpu = true
+                }.onFailure { errors.append("GPU: ").append(it.message ?: it.javaClass.simpleName).append(" | ") }
             }
-            val engine = itp!!
+
+            // 2) NNAPI
+            if (itp == null) {
+                runCatching {
+                    val nnOpts = Interpreter.Options().apply {
+                        numThreads = 4
+                        val delegate = NnApiDelegate()
+                        nnApi = delegate
+                        addDelegate(delegate)
+                    }
+                    itp = Interpreter(model, nnOpts)
+                }.onFailure { errors.append("NNAPI: ").append(it.message ?: it.javaClass.simpleName).append(" | ") }
+                if (itp == null) {
+                    runCatching { nnApi?.close() }
+                    nnApi = null
+                }
+            }
+
+            // 3) 纯 CPU（仅 float32 / int8 模型能跑）
+            if (itp == null) {
+                runCatching {
+                    itp = Interpreter(model, Interpreter.Options().apply { numThreads = 4 })
+                }.onFailure { errors.append("CPU: ").append(it.message ?: it.javaClass.simpleName).append(" | ") }
+            }
+
+            val engine = itp ?: throw IllegalStateException(
+                "所有后端均失败。当前模型很可能是 float16，需要 GPU 支持。\n" + errors.toString()
+            )
             interpreter = engine
 
             val inShape = engine.getInputTensor(0).shape()
@@ -93,6 +133,7 @@ class YoloDetector(
             if (inputH <= 0) inputH = 640
 
             val dt = engine.getInputTensor(0).dataType()
+            backend = if (usingGpu) "GPU" else if (nnApi != null) "NNAPI" else "CPU"
             isQuantized = dt == DataType.UINT8 || dt == DataType.INT8
             isSsd = engine.outputTensorCount >= 2
 
@@ -379,6 +420,9 @@ class YoloDetector(
         interpreter = null
         runCatching { nnApi?.close() }
         nnApi = null
+        runCatching { gpuDelegateRef?.close() }
+        gpuDelegateRef = null
+        usingGpu = false
         outputCache = null
         outputCacheKey = ""
         ready = false
