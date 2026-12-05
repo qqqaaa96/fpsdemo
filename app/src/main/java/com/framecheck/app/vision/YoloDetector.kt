@@ -77,22 +77,21 @@ class YoloDetector(
             var itp: Interpreter? = null
             val errors = StringBuilder()
 
-            // 1) GPU delegate
+            // 1) GPU delegate（float16 模型必需）
             if (itp == null) {
                 runCatching {
-                    val gpuOpts = Interpreter.Options().apply { numThreads = 4 }
-                    val gpuDelegate = org.tensorflow.lite.gpu.CompatibilityList()
-                    if (gpuDelegate.isDelegateSupportedOnThisDevice) {
-                        val delegateOptions = gpuDelegate.bestOptionsForThisDevice
-                        val gpu = org.tensorflow.lite.gpu.GpuDelegate(delegateOptions)
-                        gpuDelegateRef = gpu
+                    val gpu = org.tensorflow.lite.gpu.GpuDelegate()
+                    gpuDelegateRef = gpu
+                    val gpuOpts = Interpreter.Options().apply {
                         addDelegate(gpu)
-                    } else {
-                        throw IllegalStateException("本机不支持 GPU delegate")
                     }
                     itp = Interpreter(model, gpuOpts)
                     usingGpu = true
-                }.onFailure { errors.append("GPU: ").append(it.message ?: it.javaClass.simpleName).append(" | ") }
+                }.onFailure {
+                    errors.append("GPU: ").append(it.message ?: it.javaClass.simpleName).append(" | ")
+                    runCatching { gpuDelegateRef?.close() }
+                    gpuDelegateRef = null
+                }
             }
 
             // 2) NNAPI
