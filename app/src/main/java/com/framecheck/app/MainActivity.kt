@@ -290,6 +290,19 @@ private fun AppScreen() {
                 StatCell("目标", targets.toString(), Modifier.weight(1f))
                 StatCell("耗时", "${cost}ms", Modifier.weight(1f))
             }
+            VSpace(8)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                StatusDot(DetectionBus.visionReady)
+                Text(
+                    text = if (DetectionBus.visionReady)
+                        "AI 模型已加载 · 推理 ${DetectionBus.visionCostMs}ms"
+                    else
+                        "AI 模型未加载，当前为帧差模式",
+                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                    color = if (DetectionBus.visionReady) Signal else InkFaint,
+                    modifier = Modifier.padding(start = 6.dp)
+                )
+            }
 
             VSpace(26)
 

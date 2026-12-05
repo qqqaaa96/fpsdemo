@@ -34,6 +34,11 @@ object DetectionBus {
     @Volatile var captureWidth: Int = 0
     @Volatile var captureHeight: Int = 0
 
+    /** 视觉模型是否加载成功 */
+    @Volatile var visionReady: Boolean = false
+    /** 单次推理耗时 ms */
+    @Volatile var visionCostMs: Long = 0
+
     /** 当前需要绘制的形状。整体替换引用，读端无锁 */
     @Volatile var shapes: List<OverlayShape> = emptyList()
 

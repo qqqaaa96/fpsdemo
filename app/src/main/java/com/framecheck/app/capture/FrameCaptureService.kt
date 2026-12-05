@@ -109,6 +109,16 @@ class FrameCaptureService : Service() {
 
     private val detector = MotionDetector()
 
+    // ---- AI 视觉检测 ----
+    private var yolo: com.framecheck.app.vision.YoloDetector? = null
+    private val tracker = com.framecheck.app.vision.TargetTracker()
+    private var visionEnabled = true
+    /** 每 N 帧跑一次模型，中间帧靠跟踪补。640 输入较慢，拉到 6 帧一次。 */
+    private val visionInterval = 6
+    private var visionFrameIdx = 0
+    /** 复用 bitmap 缓冲 */
+    private var visionBmp: android.graphics.Bitmap? = null
+
     private var processing = false
     private var frameSeq = 0L
     private var lastFrameAt = 0L
@@ -118,6 +128,8 @@ class FrameCaptureService : Service() {
     // 缓冲复用，避免每帧分配造成 GC 卡顿
     private var lumBuf = ByteArray(0)
     private var rowBuf = ByteArray(0)
+    /** 同时保留一份 RGBA，供模型使用 */
+    private var rgbaBuf: IntArray = IntArray(0)
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -224,6 +236,21 @@ class FrameCaptureService : Service() {
         workerThread = HandlerThread("frame-worker").also { it.start() }
         worker = Handler(workerThread.looper)
         createChannel()
+
+        // 加载视觉模型；没有模型文件时自动退回纯帧差模式
+        runCatching {
+            val d = com.framecheck.app.vision.YoloDetector(applicationContext)
+            if (d.load()) {
+                yolo = d
+                DetectionBus.visionReady = true
+            } else {
+                DetectionBus.visionReady = false
+                DetectionBus.message = "模型未加载: " + (d.loadError ?: "未知")
+            }
+        }.onFailure {
+            DetectionBus.visionReady = false
+        }
+
         // 注册显示变化监听，用于横竖屏切换时重建虚拟屏
         runCatching {
             val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
@@ -417,7 +444,25 @@ class FrameCaptureService : Service() {
     private fun detectionBusReset() {
         frameSeq = 0
         detector.reset()
+        tracker.reset()
+        visionFrameIdx = 0
         DetectionBus.post(0, 0, 0, emptyList())
+    }
+
+    /** 把复用的 int 缓冲变成 Bitmap，供模型使用 */
+    private fun toBitmap(argb: IntArray, width: Int, height: Int): android.graphics.Bitmap? {
+        if (width <= 0 || height <= 0 || argb.size < width * height) return null
+        return try {
+            val bmp = visionBmp
+            if (bmp == null || bmp.width != width || bmp.height != height) {
+                bmp?.recycle()
+                visionBmp = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
+            }
+            visionBmp!!.setPixels(argb, 0, width, 0, 0, width, height)
+            visionBmp
+        } catch (t: Throwable) {
+            null
+        }
     }
 
     private fun onImage(r: ImageReader) {
@@ -453,6 +498,7 @@ class FrameCaptureService : Service() {
             if (width <= 0 || height <= 0 || rowStride <= 0 || pixelStride <= 0) return
             val n = width * height
             if (lumBuf.size != n) lumBuf = ByteArray(n)
+            if (rgbaBuf.size != n) rgbaBuf = IntArray(n)
 
             buffer.rewind()
             val capacity = buffer.remaining()
@@ -476,6 +522,7 @@ class FrameCaptureService : Service() {
                     val b0 = tmp[off + 2].toInt() and 0xFF
                     // RGBA_8888 字节序为 R,G,B,A
                     lumBuf[rowBase + x] = ((r0 * 77 + g0 * 150 + b0 * 29) shr 8).toByte()
+                    rgbaBuf[rowBase + x] = (0xFF shl 24) or (r0 shl 16) or (g0 shl 8) or b0
                 }
             }
 
@@ -487,12 +534,60 @@ class FrameCaptureService : Service() {
             detector.sensitivity = DetectionBus.requestedSensitivity
 
             val t0 = System.nanoTime()
-            val tracks = detector.process(lumBuf, width, height, now)
-            val cost = (System.nanoTime() - t0) / 1_000_000L
             frameSeq++
 
-            val shapes = DetectionBusBridge.toShapes(tracks, width, height, screenW, screenH)
-            DetectionBus.post(frameSeq, tracks.size, cost, shapes)
+            val model = yolo
+            val shapes: List<com.framecheck.app.core.OverlayShape>
+            var targetCount: Int
+
+            if (visionEnabled && model != null && model.ready) {
+                // 降频推理：每 visionInterval 帧跑一次模型
+                visionFrameIdx++
+                if (visionFrameIdx % visionInterval == 0) {
+                    val bmp = toBitmap(rgbaBuf, width, height)
+                    if (bmp != null) {
+                        val dets = runCatching { model.detect(bmp) }.getOrElse { emptyList() }
+                        DetectionBus.visionCostMs = model.lastCostMs
+                        val rects = ArrayList<android.graphics.RectF>(dets.size)
+                        for (d in dets) {
+                            rects.add(
+                                android.graphics.RectF(
+                                    d.left * screenW,
+                                    d.top * screenH,
+                                    d.right * screenW,
+                                    d.bottom * screenH
+                                )
+                            )
+                        }
+                        tracker.update(rects, now, screenW, screenH)
+                    }
+                }
+
+                val list = ArrayList<com.framecheck.app.core.OverlayShape>()
+                for (t in tracker.active()) {
+                    val b = t.box
+                    if (b.width() < 6f || b.height() < 6f) continue
+                    val rect = android.graphics.Rect(
+                        b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt()
+                    )
+                    val anchor = android.graphics.PointF(rect.centerX().toFloat(), rect.top.toFloat())
+                    val from = android.graphics.PointF(screenW * 0.5f, 0f)
+                    list.add(
+                        com.framecheck.app.core.OverlayShape(
+                            t.id, rect, from, anchor, t.hits <= 3
+                        )
+                    )
+                }
+                shapes = list
+                targetCount = list.size
+            } else {
+                val tracks = detector.process(lumBuf, width, height, now)
+                shapes = DetectionBusBridge.toShapes(tracks, width, height, screenW, screenH)
+                targetCount = tracks.size
+            }
+
+            val cost = (System.nanoTime() - t0) / 1_000_000L
+            DetectionBus.post(frameSeq, targetCount, cost, shapes)
             if (frameSeq == 1L) {
                 DetectionBus.message = "采集正常 ${width}x${height}"
             }
@@ -527,6 +622,10 @@ class FrameCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { yolo?.close() }
+        yolo = null
+        runCatching { visionBmp?.recycle() }
+        visionBmp = null
         runCatching {
             val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
             dm.unregisterDisplayListener(displayListener)

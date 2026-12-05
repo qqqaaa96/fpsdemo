@@ -1,0 +1,312 @@
+package com.framecheck.app.vision
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.RectF
+import org.tensorflow.lite.DataType
+import org.tensorflow.lite.Interpreter
+import org.tensorflow.lite.nnapi.NnApiDelegate
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
+import kotlin.math.max
+import kotlin.math.min
+
+/** 一个检测结果，坐标已归一化到 0~1 */
+class Detection(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val score: Float,
+    val classId: Int,
+    val label: String
+) {
+    val rect: RectF get() = RectF(left, top, right, bottom)
+}
+
+/**
+ * 轻量目标检测：加载 TFLite 模型做推理。
+ *
+ * 自动适配两种常见导出格式：
+ *  1. YOLOv8 TFLite：单输出 [1, 4+nc, N]
+ *  2. SSD / TF Object Detection API：box[1,N,4] + score[1,N,C]
+ *
+ * 输出坐标统一为 0~1 比例，调用方自行映射到屏幕。
+ */
+class YoloDetector(
+    private val context: Context,
+    private val modelAsset: String = "model.tflite",
+    private val labelAsset: String = "labels.txt",
+    var scoreThreshold: Float = 0.35f,
+    var iouThreshold: Float = 0.45f,
+    /** 只保留这些类别，null 表示全部 */
+    var keepLabels: Set<String>? = setOf("person")
+) {
+
+    private var interpreter: Interpreter? = null
+    private var nnApi: NnApiDelegate? = null
+    private var labels: List<String> = emptyList()
+
+    private var inputW = 640
+    private var inputH = 640
+    private var isQuantized = false
+    private var isSsd = false
+
+    var ready = false
+        private set
+    var loadError: String? = null
+        private set
+
+    fun load(): Boolean {
+        return try {
+            labels = readLabels()
+            val model = loadModelFile()
+
+            val opts = Interpreter.Options().apply {
+                numThreads = 4
+                runCatching {
+                    nnApi = NnApiDelegate()
+                    addDelegate(nnApi)
+                }
+            }
+
+            val itp = Interpreter(model, opts)
+            interpreter = itp
+
+            val inShape = itp.getInputTensor(0).shape()
+            if (inShape.size >= 3) {
+                inputH = inShape[1]
+                inputW = inShape[2]
+            }
+            if (inputW <= 0) inputW = 640
+            if (inputH <= 0) inputH = 640
+
+            val dt = itp.getInputTensor(0).dataType()
+            isQuantized = dt == DataType.UINT8 || dt == DataType.INT8
+            isSsd = itp.outputTensorCount >= 2
+
+            ready = true
+            true
+        } catch (t: Throwable) {
+            loadError = t.javaClass.simpleName + ": " + (t.message ?: "")
+            ready = false
+            false
+        }
+    }
+
+    private fun readLabels(): List<String> = runCatching {
+        context.assets.open(labelAsset).bufferedReader().useLines { seq ->
+            seq.map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        }
+    }.getOrElse { emptyList() }
+
+    private fun loadModelFile(): MappedByteBuffer {
+        val fd = context.assets.openFd(modelAsset)
+        FileInputStream(fd.fileDescriptor).use { stream ->
+            return stream.channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+        }
+    }
+
+    /** 最近一次推理耗时（毫秒），供界面展示 */
+    var lastCostMs: Long = 0
+        private set
+
+    fun detect(bitmap: Bitmap): List<Detection> {
+        val itp = interpreter ?: return emptyList()
+        if (!ready) return emptyList()
+
+        val t0 = System.nanoTime()
+        val input = preprocess(bitmap)
+        val outputs = allocateOutputs(itp)
+
+        val result = runCatching { itp.runForMultipleInputsOutputs(arrayOf(input), outputs) }
+        if (result.isFailure) {
+            lastCostMs = (System.nanoTime() - t0) / 1_000_000L
+            return emptyList()
+        }
+
+        val dets = if (isSsd) parseSsd(outputs) else parseYolo(outputs)
+        lastCostMs = (System.nanoTime() - t0) / 1_000_000L
+        return dets
+    }
+
+    private fun allocateOutputs(itp: Interpreter): MutableMap<Int, Any> {
+        val map = HashMap<Int, Any>()
+        for (i in 0 until itp.outputTensorCount) {
+            val shape = itp.getOutputTensor(i).shape()
+            val isFloat = itp.getOutputTensor(i).dataType() == DataType.FLOAT32
+            if (shape.size < 2) continue
+            map[i] = if (isFloat) {
+                Array(shape[0]) { Array(shape[1]) { FloatArray(shape.getOrElse(2) { 1 }) } }
+            } else {
+                Array(shape[0]) { Array(shape[1]) { ByteArray(shape.getOrElse(2) { 1 }) } }
+            }
+        }
+        return map
+    }
+
+    private fun preprocess(bitmap: Bitmap): ByteBuffer {
+        val scaled = if (bitmap.width == inputW && bitmap.height == inputH) {
+            bitmap
+        } else {
+            Bitmap.createScaledBitmap(bitmap, inputW, inputH, true)
+        }
+        val pixels = IntArray(inputW * inputH)
+        scaled.getPixels(pixels, 0, inputW, 0, 0, inputW, inputH)
+        if (scaled !== bitmap) scaled.recycle()
+
+        return if (isQuantized) {
+            val buf = ByteBuffer.allocateDirect(inputW * inputH * 3)
+            buf.order(ByteOrder.nativeOrder())
+            for (p in pixels) {
+                buf.put((p shr 16 and 0xFF).toByte())
+                buf.put((p shr 8 and 0xFF).toByte())
+                buf.put((p and 0xFF).toByte())
+            }
+            buf.rewind()
+            buf
+        } else {
+            val buf = ByteBuffer.allocateDirect(inputW * inputH * 3 * 4)
+            buf.order(ByteOrder.nativeOrder())
+            for (p in pixels) {
+                buf.putFloat((p shr 16 and 0xFF) / 255f)
+                buf.putFloat((p shr 8 and 0xFF) / 255f)
+                buf.putFloat((p and 0xFF) / 255f)
+            }
+            buf.rewind()
+            buf
+        }
+    }
+
+    private fun parseYolo(outputs: Map<Int, Any>): List<Detection> {
+        @Suppress("UNCHECKED_CAST")
+        val raw = outputs[0] as? Array<Array<FloatArray>> ?: return emptyList()
+        if (raw.isEmpty()) return emptyList()
+        val ch = raw[0]
+        if (ch.size < 5) return emptyList()
+        val anchors = ch[0].size
+        val nc = ch.size - 4
+        if (nc <= 0) return emptyList()
+
+        val cands = ArrayList<Detection>()
+        for (a in 0 until anchors) {
+            var bestScore = 0f
+            var bestCls = -1
+            for (c in 0 until nc) {
+                val s = ch[4 + c][a]
+                if (s > bestScore) {
+                    bestScore = s
+                    bestCls = c
+                }
+            }
+            if (bestScore < scoreThreshold || bestCls < 0) continue
+
+            val cx = ch[0][a]
+            val cy = ch[1][a]
+            val ww = ch[2][a]
+            val hh = ch[3][a]
+
+            val nx = if (cx > 2f) cx / inputW else cx
+            val ny = if (cy > 2f) cy / inputH else cy
+            val nw = if (ww > 2f) ww / inputW else ww
+            val nh = if (hh > 2f) hh / inputH else hh
+
+            val label = labels.getOrElse(bestCls) { "class$bestCls" }
+            if (keepLabels != null && label !in keepLabels) continue
+
+            cands.add(
+                Detection(
+                    (nx - nw / 2f).coerceIn(0f, 1f),
+                    (ny - nh / 2f).coerceIn(0f, 1f),
+                    (nx + nw / 2f).coerceIn(0f, 1f),
+                    (ny + nh / 2f).coerceIn(0f, 1f),
+                    bestScore, bestCls, label
+                )
+            )
+        }
+        return nms(cands)
+    }
+
+    private fun parseSsd(outputs: Map<Int, Any>): List<Detection> {
+        @Suppress("UNCHECKED_CAST")
+        val boxes = outputs[0] as? Array<Array<FloatArray>> ?: return emptyList()
+        @Suppress("UNCHECKED_CAST")
+        val scores = outputs[1] as? Array<Array<FloatArray>> ?: return emptyList()
+        if (boxes.isEmpty() || scores.isEmpty()) return emptyList()
+        val b0 = boxes[0]
+        val s0 = scores[0]
+        val n = min(b0.size, s0.size)
+
+        val cands = ArrayList<Detection>()
+        for (i in 0 until n) {
+            val box = b0[i]
+            val sc = s0[i]
+            if (box.size < 4) continue
+            var bestScore = 0f
+            var bestCls = -1
+            for (c in sc.indices) {
+                if (sc[c] > bestScore) {
+                    bestScore = sc[c]
+                    bestCls = c
+                }
+            }
+            if (bestScore < scoreThreshold || bestCls < 0) continue
+
+            val label = labels.getOrElse(bestCls) { "class$bestCls" }
+            if (keepLabels != null && label !in keepLabels) continue
+
+            val top = box[0].coerceIn(0f, 1f)
+            val left = box[1].coerceIn(0f, 1f)
+            val bottom = box[2].coerceIn(0f, 1f)
+            val right = box[3].coerceIn(0f, 1f)
+            if (right <= left || bottom <= top) continue
+
+            cands.add(Detection(left, top, right, bottom, bestScore, bestCls, label))
+        }
+        return nms(cands)
+    }
+
+    private fun nms(input: List<Detection>): List<Detection> {
+        if (input.isEmpty()) return emptyList()
+        val sorted = input.sortedByDescending { it.score }
+        val out = ArrayList<Detection>()
+        val removed = BooleanArray(sorted.size)
+
+        for (i in sorted.indices) {
+            if (removed[i]) continue
+            val a = sorted[i]
+            out.add(a)
+            for (j in i + 1 until sorted.size) {
+                if (removed[j]) continue
+                val b = sorted[j]
+                if (a.classId != b.classId) continue
+                if (iou(a, b) > iouThreshold) removed[j] = true
+            }
+        }
+        return out
+    }
+
+    private fun iou(a: Detection, b: Detection): Float {
+        val l = max(a.left, b.left)
+        val t = max(a.top, b.top)
+        val r = min(a.right, b.right)
+        val bo = min(a.bottom, b.bottom)
+        if (r <= l || bo <= t) return 0f
+        val inter = (r - l) * (bo - t)
+        val areaA = (a.right - a.left) * (a.bottom - a.top)
+        val areaB = (b.right - b.left) * (b.bottom - b.top)
+        val union = areaA + areaB - inter
+        return if (union <= 0f) 0f else inter / union
+    }
+
+    fun close() {
+        runCatching { interpreter?.close() }
+        interpreter = null
+        runCatching { nnApi?.close() }
+        nnApi = null
+        ready = false
+    }
+}
