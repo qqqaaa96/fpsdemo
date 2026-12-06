@@ -12,18 +12,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.draw.drawBehind
 import com.framecheck.app.ui.bottombar.FloatingBottomBar
 import com.framecheck.app.ui.bottombar.FloatingBottomBarItem
-import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -89,7 +83,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             FrameCheckTheme {
-                // 底栏内部用 MiuixTheme 取色与前影，必须包在外层
                 MiuixTheme {
                     AppRoot()
                 }
@@ -101,33 +94,21 @@ class MainActivity : ComponentActivity() {
 /**
  * 应用主壳：液态玻璃底栏 + 两页内容。
  *
- * 关键：页面内容必须通过 layerBackdrop(backdrop) 注册进 backdrop，
- * 底栏才能从同一张底层图上采样出折射效果。漏了这一步底栏就是一坨实心色。
+ * 关键：页面内容必须用 layerBackdrop(backdrop) 注册进 backdrop，
+ * 底栏才能从同一张底层图上采样出折射。漏了这步底栏会变成实心色。
  */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AppRoot() {
     var selectedTab by remember { mutableStateOf(0) }
-    val pagerState = rememberPagerState(initialPage = 0) { 2 }
-    val scope = rememberCoroutineScope()
 
-    // 页面背景 + 内容合成一张 backdrop，供底栏采样
     val backdrop = rememberLayerBackdrop {
         drawRect(Paper)
         drawContent()
     }
 
-    // pager 与 tab 双向同步
-    LaunchedEffect(pagerState.currentPage) {
-        selectedTab = pagerState.currentPage
-    }
-
     Box(Modifier.fillMaxSize().background(Paper)) {
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.fillMaxSize().layerBackdrop(backdrop)
-        ) { page ->
-            when (page) {
+        Box(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
+            when (selectedTab) {
                 0 -> AppScreen()
                 else -> SettingsScreen()
             }
@@ -139,10 +120,7 @@ private fun AppRoot() {
                 .padding(start = 28.dp, end = 28.dp)
                 .padding(bottom = 24.dp),
             selectedIndex = selectedTab,
-            onSelected = { index ->
-                selectedTab = index
-                scope.launch { pagerState.animateScrollToPage(index) }
-            },
+            onSelected = { selectedTab = it },
             backdrop = backdrop,
             tabsCount = 2,
             isBlurEnabled = true

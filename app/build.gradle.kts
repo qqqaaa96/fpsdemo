@@ -1,17 +1,23 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+    // AGP 9.0+ 内置 Kotlin 支持，不能再应用 org.jetbrains.kotlin.android
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
     namespace = "com.framecheck.app"
-    compileSdk = 35
+    compileSdk {
+        version =
+            release(37) {
+                minorApiLevel = 0
+            }
+    }
 
     defaultConfig {
         applicationId = "com.framecheck.app"
-        minSdk = 24
-        targetSdk = 34
+        // miuix-blur 0.9.4 要求 minSdk >= 33
+        minSdk = 33
+        targetSdk = 37
         versionCode = 1
         versionName = "1.0"
 
@@ -34,10 +40,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_21
         targetCompatibility = JavaVersion.VERSION_21
     }
-    kotlinOptions {
-        jvmTarget = "21"
-        freeCompilerArgs += listOf("-Xjvm-default=all")
-    }
+    // Compose 编译器由 org.jetbrains.kotlin.plugin.compose 提供
     buildFeatures {
         compose = true
     }
@@ -55,21 +58,28 @@ android {
 }
 
 dependencies {
-    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.0.21")
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
-    implementation("androidx.activity:activity-compose:1.9.3")
-    implementation(platform("androidx.compose:compose-bom:2024.09.03"))
+
+    // activity-compose 1.13.0+ 才会通过 ComponentActivity 自动提供
+    // LocalNavigationEventDispatcherOwner，miuix 内部控件依赖它
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
+    implementation("androidx.activity:activity-compose:1.13.0")
+
+    implementation(platform("androidx.compose:compose-bom:2026.09.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
-    implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3:1.5.0-alpha28")
 
-    // 液态玻璃底栏依赖（Backdrop / layerBackdrop / blur / Highlight）
+    // 液态玻璃底栏
     implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.4")
     implementation("top.yukonga.miuix.kmp:miuix-blur-android:0.9.4")
+
+    // NavigationEvent（miuix 内部返回处理必需，缺了会报
+    // No NavigationEventDispatcher was provided）
+    implementation("androidx.navigationevent:navigationevent-compose:1.1.2")
 
     // TensorFlow Lite：本地目标检测推理
     implementation("org.tensorflow:tensorflow-lite:2.16.1")
@@ -78,8 +88,17 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
-    androidTestImplementation(platform("androidx.compose:compose-bom:2024.09.03"))
+    androidTestImplementation(platform("androidx.compose:compose-bom:2026.09.00"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+}
+
+kotlin {
+    compilerOptions {
+        freeCompilerArgs.addAll(
+            "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api",
+            "-opt-in=androidx.compose.material3.ExperimentalMaterial3ExpressiveApi",
+        )
+    }
 }
