@@ -12,10 +12,21 @@ import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.ui.graphics.graphicsLayer
 import com.framecheck.app.ui.bottombar.FloatingBottomBar
 import com.framecheck.app.ui.bottombar.FloatingBottomBarItem
 import top.yukonga.miuix.kmp.blur.layerBackdrop
@@ -108,9 +119,24 @@ private fun AppRoot() {
 
     Box(Modifier.fillMaxSize().background(Paper)) {
         Box(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-            when (selectedTab) {
-                0 -> AppScreen()
-                else -> SettingsScreen()
+            // 页面切换：淡入 + 轻微位移，方向跟随 tab 方向
+            AnimatedContent(
+                targetState = selectedTab,
+                transitionSpec = {
+                    val forward = targetState > initialState
+                    val dir = if (forward) 1 else -1
+                    (fadeIn(tween(240)) + slideInHorizontally(tween(300)) { it / 14 * dir })
+                        .togetherWith(
+                            fadeOut(tween(170)) + slideOutHorizontally(tween(300)) { -it / 14 * dir }
+                        )
+                },
+                label = "pageSwitch",
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                when (page) {
+                    0 -> AppScreen()
+                    else -> SettingsScreen()
+                }
             }
         }
 
@@ -120,37 +146,71 @@ private fun AppRoot() {
                 .padding(start = 28.dp, end = 28.dp)
                 .padding(bottom = 24.dp),
             selectedIndex = selectedTab,
-            onSelected = { selectedTab = it },
+            onSelected = { if (it != selectedTab) selectedTab = it },
             backdrop = backdrop,
             tabsCount = 2,
             isBlurEnabled = true
         ) { activateTab ->
-            FloatingBottomBarItem(
+            TabLabel(
+                text = "主页",
                 selected = selectedTab == 0,
-                onClick = { activateTab(0) },
-                modifier = Modifier.defaultMinSize(minWidth = 76.dp)
-            ) {
-                GlassTabGlyph(selected = selectedTab == 0)
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    "主页",
-                    fontSize = 11.sp,
-                    color = if (selectedTab == 0) Ink else InkFaint,
-                    fontWeight = if (selectedTab == 0) FontWeight.SemiBold else FontWeight.Normal
-                )
-            }
-            FloatingBottomBarItem(
+                glyph = { sel -> GlassTabGlyph(selected = sel) },
+                onClick = { activateTab(0) }
+            )
+            TabLabel(
+                text = "设置",
                 selected = selectedTab == 1,
-                onClick = { activateTab(1) },
-                modifier = Modifier.defaultMinSize(minWidth = 76.dp)
+                glyph = { sel -> GlassTabGlyph(selected = sel, isSettings = true) },
+                onClick = { activateTab(1) }
+            )
+        }
+    }
+}
+
+/**
+ * 底栏里的单个 tab：图标 + 文字严格垂直居中。
+ * 不用 Spacer 手动捣间距（会造成整体下移），交给固定高度容器居中。
+ */
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.TabLabel(
+    text: String,
+    selected: Boolean,
+    glyph: @Composable (Boolean) -> Unit,
+    onClick: () -> Unit
+) {
+    val scale by animateFloatAsState(
+        targetValue = if (selected) 1f else 0.94f,
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 900f),
+        label = "tabScale"
+    )
+    // 注意：FloatingBottomBarItem 内部已调用 weight(1f)，这里不能再调一次
+    FloatingBottomBarItem(
+        selected = selected,
+        onClick = onClick,
+        modifier = Modifier
+            .defaultMinSize(minWidth = 76.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+    ) {
+        // 固定 52dp 容器，内部整体居中，图标与文字间距固定 3dp
+        Box(
+            Modifier.height(52.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
             ) {
-                GlassTabGlyph(selected = selectedTab == 1, isSettings = true)
-                Spacer(Modifier.height(2.dp))
+                glyph(selected)
+                Spacer(Modifier.height(3.dp))
                 Text(
-                    "设置",
-                    fontSize = 11.sp,
-                    color = if (selectedTab == 1) Ink else InkFaint,
-                    fontWeight = if (selectedTab == 1) FontWeight.SemiBold else FontWeight.Normal
+                    text = text,
+                    fontSize = 10.sp,
+                    lineHeight = 12.sp,
+                    color = if (selected) Ink else InkFaint,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                 )
             }
         }
@@ -608,22 +668,43 @@ private fun AppScreen() {
 
 @Composable
 private fun PrimaryButton(text: String, active: Boolean, onClick: () -> Unit) {
+    val bg by animateColorAsState(
+        targetValue = if (active) Paper else Ink,
+        animationSpec = tween(280),
+        label = "btnBg"
+    )
+    val fg by animateColorAsState(
+        targetValue = if (active) Ink else Paper,
+        animationSpec = tween(280),
+        label = "btnFg"
+    )
+
     Box(
         Modifier
             .fillMaxWidth()
             .height(56.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(if (active) Paper else Ink)
+            .background(bg)
             .then(if (active) Modifier.border(1.5.dp, Ink, RoundedCornerShape(12.dp)) else Modifier)
             .clickableNoRipple { onClick() },
         contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = text,
-            style = androidx.compose.material3.MaterialTheme.typography.headlineSmall,
-            color = if (active) Ink else Paper,
-            fontWeight = FontWeight.Bold
-        )
+        // 文字切换也做淡入淡出，避免直接跳变
+        androidx.compose.animation.AnimatedContent(
+            targetState = text,
+            transitionSpec = {
+                (androidx.compose.animation.fadeIn(tween(180)))
+                    .togetherWith(androidx.compose.animation.fadeOut(tween(120)))
+            },
+            label = "btnText"
+        ) { t ->
+            Text(
+                text = t,
+                style = androidx.compose.material3.MaterialTheme.typography.headlineSmall,
+                color = fg,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }
 

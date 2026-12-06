@@ -21,20 +21,48 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.graphicsLayer
 
 /** 无涟漪点击，保持黑白干净 */
 @Composable
 fun Modifier.clickableNoRipple(enabled: Boolean = true, onClick: () -> Unit): Modifier {
     val source = remember { MutableInteractionSource() }
-    return this.clickable(
-        enabled = enabled,
-        interactionSource = source,
-        indication = null,
-        onClick = onClick
+    val pressed by source.collectIsPressedAsState()
+
+    // 按压时轻微缩小 + 淡出，松手弹回，比单纯的涟汦更有实物感
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.96f else 1f,
+        animationSpec = spring(dampingRatio = 0.52f, stiffness = 1400f),
+        label = "pressScale"
     )
+    val alpha by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.72f else 1f,
+        animationSpec = tween(90),
+        label = "pressAlpha"
+    )
+
+    return this
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+            this.alpha = alpha
+        }
+        .clickable(
+            enabled = enabled,
+            interactionSource = source,
+            indication = null,
+            onClick = onClick
+        )
 }
 
 /** 细横线分隔 */
@@ -86,14 +114,24 @@ fun Segmented(
     ) {
         options.forEachIndexed { i, label ->
             val active = i == selectedIndex
+            // 选中背景与文字颜色都做平滑过渡
+            val bg by animateColorAsState(
+                targetValue = if (active) Ink else Color.Transparent,
+                animationSpec = tween(220),
+                label = "segBg"
+            )
+            val fg by animateColorAsState(
+                targetValue = if (active) Paper else InkSoft,
+                animationSpec = tween(220),
+                label = "segFg"
+            )
             Box(
                 Modifier
                     .weight(1f)
-                    .fillMaxWidth()
                     .height(36.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .background(if (active) Ink else Color.Transparent)
-                    .clickableNoRipple { onSelect(i) },
+                    .background(bg)
+                    .clickableNoRipple { if (!active) onSelect(i) },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -101,7 +139,7 @@ fun Segmented(
                     style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
                     fontSize = 13.sp,
                     fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                    color = if (active) Paper else InkSoft
+                    color = fg
                 )
             }
         }
