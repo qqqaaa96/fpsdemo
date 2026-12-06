@@ -3,6 +3,8 @@
 // 不要在这里用 allprojects { repositories { ... } }，否则 AGP 8.x 会报 FAIL_ON_PROJECT_REPOS。
 plugins {
     id("com.android.application") version "8.12.0" apply false
-    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+    // Kotlin 2.0 起 Compose 编译器作为独立插件
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
 }
 

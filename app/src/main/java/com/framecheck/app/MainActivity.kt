@@ -12,8 +12,21 @@ import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.drawBehind
+import com.framecheck.app.ui.bottombar.FloatingBottomBar
+import com.framecheck.app.ui.bottombar.FloatingBottomBarItem
+import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -76,9 +89,150 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             FrameCheckTheme {
-                AppScreen()
+                // 底栏内部用 MiuixTheme 取色与前影，必须包在外层
+                MiuixTheme {
+                    AppRoot()
+                }
             }
         }
+    }
+}
+
+/**
+ * 应用主壳：液态玻璃底栏 + 两页内容。
+ *
+ * 关键：页面内容必须通过 layerBackdrop(backdrop) 注册进 backdrop，
+ * 底栏才能从同一张底层图上采样出折射效果。漏了这一步底栏就是一坨实心色。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun AppRoot() {
+    var selectedTab by remember { mutableStateOf(0) }
+    val pagerState = rememberPagerState(initialPage = 0) { 2 }
+    val scope = rememberCoroutineScope()
+
+    // 页面背景 + 内容合成一张 backdrop，供底栏采样
+    val backdrop = rememberLayerBackdrop {
+        drawRect(Paper)
+        drawContent()
+    }
+
+    // pager 与 tab 双向同步
+    LaunchedEffect(pagerState.currentPage) {
+        selectedTab = pagerState.currentPage
+    }
+
+    Box(Modifier.fillMaxSize().background(Paper)) {
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize().layerBackdrop(backdrop)
+        ) { page ->
+            when (page) {
+                0 -> AppScreen()
+                else -> SettingsScreen()
+            }
+        }
+
+        FloatingBottomBar(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 28.dp, end = 28.dp)
+                .padding(bottom = 24.dp),
+            selectedIndex = selectedTab,
+            onSelected = { index ->
+                selectedTab = index
+                scope.launch { pagerState.animateScrollToPage(index) }
+            },
+            backdrop = backdrop,
+            tabsCount = 2,
+            isBlurEnabled = true
+        ) { activateTab ->
+            FloatingBottomBarItem(
+                selected = selectedTab == 0,
+                onClick = { activateTab(0) },
+                modifier = Modifier.defaultMinSize(minWidth = 76.dp)
+            ) {
+                GlassTabGlyph(selected = selectedTab == 0)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "主页",
+                    fontSize = 11.sp,
+                    color = if (selectedTab == 0) Ink else InkFaint,
+                    fontWeight = if (selectedTab == 0) FontWeight.SemiBold else FontWeight.Normal
+                )
+            }
+            FloatingBottomBarItem(
+                selected = selectedTab == 1,
+                onClick = { activateTab(1) },
+                modifier = Modifier.defaultMinSize(minWidth = 76.dp)
+            ) {
+                GlassTabGlyph(selected = selectedTab == 1, isSettings = true)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "设置",
+                    fontSize = 11.sp,
+                    color = if (selectedTab == 1) Ink else InkFaint,
+                    fontWeight = if (selectedTab == 1) FontWeight.SemiBold else FontWeight.Normal
+                )
+            }
+        }
+    }
+}
+
+/** 简单位图：主页是网格，设置是滑杆；用 Canvas 画，不依赖任何图标库 */
+@Composable
+private fun GlassTabGlyph(selected: Boolean, isSettings: Boolean = false) {
+    val color = if (selected) Ink else InkFaint
+    androidx.compose.foundation.Canvas(Modifier.size(19.dp)) {
+        val s = size.minDimension
+        val sw = s * 0.11f
+        if (!isSettings) {
+            // 主页：四个小方块
+            val g = s * 0.10f
+            val cell = (s - g) / 2f
+            drawRect(color, topLeft = androidx.compose.ui.geometry.Offset(0f, 0f),
+                size = androidx.compose.ui.geometry.Size(cell, cell))
+            drawRect(color, topLeft = androidx.compose.ui.geometry.Offset(cell + g, 0f),
+                size = androidx.compose.ui.geometry.Size(cell, cell))
+            drawRect(color, topLeft = androidx.compose.ui.geometry.Offset(0f, cell + g),
+                size = androidx.compose.ui.geometry.Size(cell, cell))
+            drawRect(color, topLeft = androidx.compose.ui.geometry.Offset(cell + g, cell + g),
+                size = androidx.compose.ui.geometry.Size(cell, cell))
+        } else {
+            // 设置：三条滑杆
+            for (i in 0..2) {
+                val y = s * (0.2f + i * 0.3f)
+                drawLine(color, androidx.compose.ui.geometry.Offset(0f, y),
+                    androidx.compose.ui.geometry.Offset(s, y), sw)
+                val knobX = when (i) { 0 -> s * 0.7f; 1 -> s * 0.35f; else -> s * 0.55f }
+                drawCircle(color, radius = sw * 1.4f,
+                    center = androidx.compose.ui.geometry.Offset(knobX, y))
+            }
+        }
+    }
+}
+
+/** 设置页：目前留空 */
+@Composable
+private fun SettingsScreen() {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .padding(start = 22.dp, end = 22.dp, bottom = 118.dp)
+    ) {
+        VSpace(26)
+        Text(
+            text = "FRAME / CHECK",
+            style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+            color = InkFaint
+        )
+        VSpace(10)
+        Text(
+            text = "设置",
+            style = androidx.compose.material3.MaterialTheme.typography.displaySmall,
+            color = Ink
+        )
     }
 }
 
@@ -237,9 +391,9 @@ private fun AppScreen() {
             Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 22.dp)
+                // 底部留出悬浮底栏的高度，避免内容被遮住
+                .padding(start = 22.dp, end = 22.dp, bottom = 118.dp)
         ) {
             VSpace(26)
 
